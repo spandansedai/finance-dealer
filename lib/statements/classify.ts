@@ -1,0 +1,249 @@
+/**
+ * @file lib/statements/classify.ts
+ * @description Turns parsed statement rows into proposed ledger entries:
+ * suggests a category, spots movements between the user's own accounts
+ * (eSewa / Khalti loads, ATM cash), and flags rows that are already recorded.
+ * Pure functions; the review screen lets the user change every suggestion.
+ */
+
+import type { Account, AccountTransfer, Transaction } from '@/types';
+import type { StatementRow } from './types';
+
+export const INCOME_CATEGORIES = ['Salary', 'Side Hustle', 'Bonus / Allowance', 'Dividend & Returns', 'Freelance', 'Other Income'];
+export const EXPENSE_CATEGORIES = [
+  'Rent',
+  'Food & Groceries',
+  'Utilities',
+  'Entertainment',
+  'Transportation',
+  'Healthcare',
+  'Shopping',
+  'Education',
+  'Other Expense',
+];
+
+/** Keyword rules, first match wins. Matched against the lower-cased description. */
+const EXPENSE_RULES: [string, RegExp][] = [
+  ['Utilities', /\bnea\b|nea_|electric|bijuli|khanepani|water\s*(bill|supply)|worldlink|vianet|subisu|classic\s*tech|dishhome|ntc\b|nepal\s*telecom|ncell|top\s*-?up|recharge|utility\s*payment|internet|broadband|landline|\bbill\s*pay/],
+  ['Food & Groceries', /bhat-?bhateni|bigmart|big\s*mart|salesberry|megamart|mega\s*mart|grocery|groceries|mart\b|supermarket|foodmandu|bhojdeals|restaurant|cafe|caf[eé]|bakery|momo|kfc|pizza|burger|food|kitchen|tea\s*house|khaja/],
+  ['Transportation', /pathao|indrive|in\s*drive|tootle|uber|taxi|petrol|fuel|diesel|nepal\s*oil|bus\s*(ticket|sewa)|air\s*lines?|airlines|buddha\s*air|yeti|shree\s*airlines|parking|vehicle|bike\s*service/],
+  ['Healthcare', /hospital|clinic|pharma|medic|health|dental|diagnostic|lab\b|nursing|polyclinic|insurance\s*premium/],
+  ['Education', /college|school|universit|campus|tuition|exam\s*fee|admission|course|udemy|coursera|books?\b|stationer/],
+  ['Entertainment', /netflix|spotify|youtube|prime\s*video|disney|steam|playstation|xbox|epic\s*games|cinema|movie|qfx|big\s*movies|concert|game/],
+  ['Shopping', /daraz|sastodeal|amazon|aliexpress|shop|store|fashion|clothing|electronics|mobile\s*shop|hamrobazar|mall\b/],
+  ['Rent', /\brent\b|ghar\s*bhada|bhada|house\s*rent|room\s*rent|landlord/],
+];
+
+const INCOME_RULES: [string, RegExp][] = [
+  ['Salary', /salary|payroll|sal\s*credit|wages|stipend/],
+  ['Dividend & Returns', /dividend|interest\s*(credit|capitali[sz]ed|paid)|int\.?\s*pd|bonus\s*share|cash\s*dividend|\bipo\s*refund/],
+  ['Bonus / Allowance', /bonus|allowance|incentive|reward|cash\s*back|cashback/],
+  ['Freelance', /upwork|fiverr|payoneer|freelanc|paypal|wise\b/],
+];
+
+export function suggestCategory(description: string, direction: 'in' | 'out'): string {
+  const text = description.toLowerCase();
+  const rules = direction === 'in' ? INCOME_RULES : EXPENSE_RULES;
+  for (const [category, pattern] of rules) {
+    if (pattern.test(text)) return category;
+  }
+  return direction === 'in' ? 'Other Income' : 'Other Expense';
+}
+
+/** Which of the user's other accounts a row probably moved money to or from. */
+type Counterparty = 'esewa' | 'khalti' | 'cash' | 'dollar_card' | null;
+
+export function detectCounterparty(description: string): Counterparty {
+  const text = description.toLowerCase();
+  if (/e-?sewa|\besew\b|esew-/.test(text)) return 'esewa';
+  if (/khalti/.test(text)) return 'khalti';
+  if (/\batm\b|cash\s*withdraw|self\s*cheque|counter\s*withdraw/.test(text)) return 'cash';
+  if (/dollar\s*card|usd\s*card|card\s*load/.test(text)) return 'dollar_card';
+  return null;
+}
+
+const COUNTERPARTY_LABEL: Record<Exclude<Counterparty, null>, string> = {
+  esewa: 'eSewa',
+  khalti: 'Khalti',
+  cash: 'cash',
+  dollar_card: 'Dollar Card',
+};
+
+export function findCounterpartyAccount(counterparty: Counterparty, accounts: Account[], importAccountId: string): Account | null {
+  if (!counterparty) return null;
+  const others = accounts.filter((a) => a.id !== importAccountId);
+  const byName = (pattern: RegExp) => others.find((a) => pattern.test(a.name));
+  switch (counterparty) {
+    case 'esewa':
+      return byName(/e-?sewa/i) ?? null;
+    case 'khalti':
+      return byName(/khalti/i) ?? null;
+    case 'cash':
+      return others.find((a) => a.type === 'cash') ?? byName(/cash|wallet/i) ?? null;
+    case 'dollar_card':
+      return others.find((a) => a.type === 'dollar_card') ?? null;
+  }
+}
+
+/** One proposed ledger entry on the review screen. */
+export interface ImportRow {
+  key: string;
+  include: boolean;
+  date: string;
+  description: string;
+  /** Amount as printed on the statement (USD for Dollar Card statements). */
+  amount: number;
+  direction: 'in' | 'out';
+  kind: 'transaction' | 'transfer';
+  category: string;
+  /** For transfers: the other account. */
+  otherAccountId: string;
+  /** Why the row starts unticked or needs a look. */
+  flags: { tone: 'warn' | 'loss' | 'neutral'; text: string }[];
+  balanceOk: boolean | null;
+}
+
+const daysBetween = (a: string, b: string) => Math.abs(Date.parse(a) - Date.parse(b)) / 86_400_000;
+const sameMoney = (a: number, b: number) => Math.abs(a - b) < 0.01;
+
+/** Start of the window the monthly cleanup keeps (first day of last month, Nepal time). */
+export function retentionCutoff(now = new Date()): string {
+  const nepal = new Date(now.getTime() + (5 * 60 + 45) * 60_000);
+  const y = nepal.getUTCFullYear();
+  const m = nepal.getUTCMonth();
+  const first = new Date(Date.UTC(y, m - 1, 1));
+  return first.toISOString().slice(0, 10);
+}
+
+interface ClassifyContext {
+  accountId: string;
+  accounts: Account[];
+  transactions: Transaction[];
+  transfers: AccountTransfer[];
+  /** Amounts are USD and will be converted; duplicates compare the USD figure. */
+  isUsd: boolean;
+  /** Only signed-in books are pruned by the monthly cleanup. */
+  pruned: boolean;
+}
+
+/** Lower-case, single-spaced text, so "Fund  Trf" and "fund trf" compare equal. */
+export const normaliseText = (text: string) => text.toLowerCase().replace(/\s+/g, ' ').trim();
+
+const exactKey = (date: string, amount: number, text: string) => `${date}|${amount.toFixed(2)}|${normaliseText(text)}`;
+
+export interface ClassifyResult {
+  rows: ImportRow[];
+  /** Rows skipped because the book already has the same date + amount + description. */
+  exactDuplicates: number;
+}
+
+export function classifyRows(rows: StatementRow[], ctx: ClassifyContext): ClassifyResult {
+  const cutoff = retentionCutoff();
+  const account = ctx.accounts.find((a) => a.id === ctx.accountId);
+
+  // Existing entries by date + amount + description, counted so that two
+  // genuine identical payments on one day are both kept when only one exists.
+  const existing = new Map<string, number>();
+  const bump = (key: string) => existing.set(key, (existing.get(key) ?? 0) + 1);
+  for (const t of ctx.transactions) {
+    bump(exactKey(t.date, ctx.isUsd && t.originalAmount != null ? t.originalAmount : t.amount, t.description));
+  }
+  for (const t of ctx.transfers) bump(exactKey(t.date, t.amount, t.note));
+  let exactDuplicates = 0;
+
+  const proposed = rows.map((row, i) => {
+    const flags: ImportRow['flags'] = [];
+    const counterparty = detectCounterparty(row.description);
+    // A wallet statement's own name in a row (eSewa rows mentioning eSewa) is not a transfer.
+    const selfCounterparty =
+      (counterparty === 'esewa' && account && /e-?sewa/i.test(account.name)) ||
+      (counterparty === 'khalti' && account && /khalti/i.test(account.name)) ||
+      (counterparty === 'dollar_card' && account?.type === 'dollar_card');
+    const other = selfCounterparty ? null : findCounterpartyAccount(counterparty, ctx.accounts, ctx.accountId);
+
+    let kind: ImportRow['kind'] = 'transaction';
+    let include = true;
+    if (other) {
+      kind = 'transfer';
+    } else if (counterparty && !selfCounterparty) {
+      flags.push({
+        tone: 'warn',
+        text: `Looks like a move to or from ${COUNTERPARTY_LABEL[counterparty]}. Add that account to record it as a transfer.`,
+      });
+    }
+
+    // 1. Exact duplicate: same date + amount + description already in the book.
+    const key = exactKey(row.date, row.amount, row.description);
+    const exactLeft = existing.get(key) ?? 0;
+    let duplicate: 'exact' | 'transfer' | 'possible' | null = null;
+    if (exactLeft > 0) {
+      existing.set(key, exactLeft - 1);
+      duplicate = 'exact';
+    }
+
+    // 2. The same movement recorded as a transfer from the other statement
+    //    (bank shows "to eSewa", eSewa shows "from bank"), up to a day apart.
+    const duplicateTransfer =
+      duplicate || ctx.isUsd
+        ? undefined
+        : ctx.transfers.find(
+            (t) =>
+              sameMoney(t.amount, row.amount) &&
+              daysBetween(t.date, row.date) <= 1 &&
+              (row.direction === 'out' ? t.fromAccountId === ctx.accountId : t.toAccountId === ctx.accountId),
+          );
+    if (duplicateTransfer) duplicate = 'transfer';
+
+    // 3. Same date, amount and account but worded differently: probably the
+    //    same entry with an edited description, but could be a real repeat.
+    if (!duplicate) {
+      const similar = ctx.transactions.some(
+        (t) =>
+          t.accountId === ctx.accountId &&
+          t.type === (row.direction === 'in' ? 'income' : 'expense') &&
+          t.date === row.date &&
+          sameMoney(ctx.isUsd && t.originalAmount != null ? t.originalAmount : t.amount, row.amount),
+      );
+      if (similar) duplicate = 'possible';
+    }
+
+    if (duplicate === 'exact') {
+      include = false;
+      exactDuplicates++;
+      flags.unshift({ tone: 'neutral', text: 'Already recorded: same date, amount and description' });
+    } else if (duplicate === 'transfer' && duplicateTransfer) {
+      include = false;
+      const otherId =
+        duplicateTransfer.fromAccountId === ctx.accountId ? duplicateTransfer.toAccountId : duplicateTransfer.fromAccountId;
+      const otherName = ctx.accounts.find((a) => a.id === otherId)?.name;
+      flags.unshift({ tone: 'neutral', text: `Already recorded as a transfer${otherName ? ` with ${otherName}` : ''}` });
+    } else if (duplicate === 'possible') {
+      flags.unshift({ tone: 'warn', text: 'Possible duplicate: same date and amount already on this account' });
+    }
+
+    if (row.balanceOk === false) {
+      // Probably misread: leave it out unless the user checks and re-ticks it.
+      include = false;
+      flags.push({ tone: 'loss', text: "Doesn't match the running balance, so it may be misread" });
+    }
+    if (ctx.pruned && row.date < cutoff) {
+      flags.push({ tone: 'warn', text: 'Older than last month: the monthly cleanup will fold it into an opening balance' });
+    }
+
+    return {
+      key: `${i}-${row.date}-${row.amount}`,
+      include,
+      date: row.date,
+      description: row.description,
+      amount: row.amount,
+      direction: row.direction,
+      kind,
+      category: suggestCategory(row.description, row.direction),
+      otherAccountId: other?.id ?? '',
+      flags,
+      balanceOk: row.balanceOk,
+    };
+  });
+
+  return { rows: proposed, exactDuplicates };
+}

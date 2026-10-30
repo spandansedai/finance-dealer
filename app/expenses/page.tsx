@@ -27,6 +27,7 @@ import { supabase } from '@/lib/supabase';
 import { useGuestMode } from '@/context/GuestModeContext';
 import { AccountsManager } from '@/components/AccountsManager';
 import { LedgerRow } from '@/components/LedgerRow';
+import { StatementImport, type StatementImportPayload } from '@/components/StatementImport';
 import {
   AffixField,
   Button,
@@ -253,6 +254,7 @@ export default function ExpensesPage() {
   const [convertModalTx, setConvertModalTx] = useState<Transaction | null>(null);
   const [convertTargetAccountId, setConvertTargetAccountId] = useState<string>('');
   const [convertDeltaAmount, setConvertDeltaAmount] = useState<string>('');
+  const [importOpen, setImportOpen] = useState(false);
 
   // Guest (sample) data only once the auth check has finished with no user, so a
   // signed-in user never sees it flash before their own records load.
@@ -481,6 +483,93 @@ export default function ExpensesPage() {
     setManualUsdRate('');
     setFormError(null);
     setCurrentPage(1);
+  };
+
+  /**
+   * Saves rows the user confirmed on the statement-import review screen.
+   * Signed in: Supabase (RLS-protected, all-or-nothing). Guest: memory only.
+   */
+  const handleImportStatement = async ({
+    transactions: newTransactions,
+    transfers: newTransfers,
+  }: StatementImportPayload): Promise<{ error?: string }> => {
+    if (!userId) {
+      // Guest mode: the in-memory sample book, never Supabase.
+      newTransactions.forEach((tx) => addGuestTransaction(tx));
+      newTransfers.forEach((tr) => addGuestTransfer(tr));
+      return {};
+    }
+
+    const txColumns =
+      'id, type, amount, category, description, date, account_id, original_amount, original_currency, exchange_rate, exchange_rate_date, exchange_rate_status, verified';
+    let insertedTx: Transaction[] = [];
+    if (newTransactions.length) {
+      const { data, error } = await supabase
+        .from('transactions')
+        .insert(
+          newTransactions.map((tx) => ({
+            user_id: userId,
+            type: tx.type,
+            amount: tx.amount,
+            category: tx.category,
+            description: tx.description,
+            date: tx.date,
+            account_id: tx.accountId ?? null,
+            original_amount: tx.originalAmount ?? null,
+            original_currency: tx.originalCurrency ?? null,
+            exchange_rate: tx.exchangeRate ?? null,
+            exchange_rate_date: tx.exchangeRateDate ?? null,
+            exchange_rate_status: tx.exchangeRateStatus ?? null,
+            verified: Boolean(tx.verified),
+          })),
+        )
+        .select(txColumns);
+      if (error || !data) {
+        return { error: 'Could not save the imported entries. Nothing from this statement was saved; please try again.' };
+      }
+      insertedTx = data.map(rowToTransaction);
+    }
+
+    let insertedTransfers: AccountTransfer[] = [];
+    if (newTransfers.length) {
+      const { data, error } = await supabase
+        .from('transfers')
+        .insert(
+          newTransfers.map((tr) => ({
+            user_id: userId,
+            from_account_id: tr.fromAccountId,
+            to_account_id: tr.toAccountId,
+            amount: tr.amount,
+            date: tr.date,
+            note: tr.note,
+            verified: Boolean(tr.verified),
+          })),
+        )
+        .select('id, from_account_id, to_account_id, amount, date, note, verified');
+      if (error || !data) {
+        // Keep the import all-or-nothing: take back the entries saved a moment ago.
+        if (insertedTx.length) {
+          const { error: undoError } = await supabase
+            .from('transactions')
+            .delete()
+            .in('id', insertedTx.map((tx) => tx.id));
+          if (undoError) {
+            await loadTransactions();
+            return {
+              error: `The transfers could not be saved, and ${insertedTx.length} imported entries could not be removed again. Check the list before importing this statement again.`,
+            };
+          }
+        }
+        return { error: 'Could not save the imported transfers. Nothing from this statement was saved; please try again.' };
+      }
+      insertedTransfers = data.map(rowToTransfer);
+    }
+
+    const byDateDesc = <T extends { date: string }>(a: T, b: T) => b.date.localeCompare(a.date);
+    setDbTransactions((prev) => [...insertedTx, ...prev].sort(byDateDesc));
+    setDbTransfers((prev) => [...insertedTransfers, ...prev].sort(byDateDesc));
+    setCurrentPage(1);
+    return {};
   };
 
   /**
@@ -996,6 +1085,9 @@ export default function ExpensesPage() {
               label={activeTransactions.length}
               value={activeTransactions.length === 1 ? 'entry' : 'entries'}
             />
+            <Button size="sm" type="button" onClick={() => setImportOpen(true)} disabled={!authChecked}>
+              Import statement
+            </Button>
             <ButtonLink size="sm" href="/">
               Overview
             </ButtonLink>
@@ -1288,6 +1380,15 @@ export default function ExpensesPage() {
                         totalItems !== activeTransactions.length ? ` (filtered from ${activeTransactions.length})` : ''
                       }`}
                 </CardSubtitle>
+                {userId && (
+                  <CardSubtitle>
+                    Kept for this month and last. Older entries are cleared on the 1st, with
+                    balances carried forward.{' '}
+                    <ButtonLink variant="link" size="xs" href="/privacy#retention">
+                      Details
+                    </ButtonLink>
+                  </CardSubtitle>
+                )}
               </div>
 
               {/* Filter Tabs */}
@@ -1552,6 +1653,17 @@ export default function ExpensesPage() {
         </Card>
       </div>
 
+
+      {importOpen && (
+        <StatementImport
+          accounts={activeAccounts}
+          transactions={activeTransactions}
+          transfers={activeTransfers}
+          isGuest={isGuest}
+          onClose={() => setImportOpen(false)}
+          onImport={handleImportStatement}
+        />
+      )}
 
       {/* Edit Transaction Modal */}
       {editingTx && (
