@@ -174,6 +174,12 @@ export interface ClassifyResult {
   transferFixes: TransferFix[];
 }
 
+/** Rupee amount a bank charged for a Dollar Card load, as printed on the card statement (":1902:F", ":497:FE"). */
+export function loadRupees(description: string): number | null {
+  const m = description.replace(/\s+/g, '').match(/:(\d{2,7})[:.](FE?)\b/i);
+  return m ? Number(m[1]) : null;
+}
+
 export function classifyRows(rows: StatementRow[], ctx: ClassifyContext): ClassifyResult {
   const cutoff = retentionCutoff();
   const account = ctx.accounts.find((a) => a.id === ctx.accountId);
@@ -310,9 +316,42 @@ export function classifyRows(rows: StatementRow[], ctx: ClassifyContext): Classi
         }
       }
     }
+    let pairWith: ImportRow['pairWith'];
+    // 2c. Dollar Card load: the card statement prints the rupees the bank charged
+    //     ("R4U6DSXMLJB:98...:1902:F" for a $12.50 load that cost Rs 1,901.88).
+    //     The bank's own statement has that payment as an expense on the same day:
+    //     together they are one transfer of those rupees, bank -> card.
+    if (!duplicate && ctx.isUsd && row.direction === 'in') {
+      const rupees = loadRupees(row.description);
+      const hit =
+        rupees === null
+          ? undefined
+          : ctx.transactions.find(
+              (t) =>
+                !usedTransactions.has(t.id) &&
+                !t.verified &&
+                t.originalAmount == null &&
+                t.type === 'expense' &&
+                !!t.accountId &&
+                t.accountId !== ctx.accountId &&
+                daysBetween(t.date, row.date) <= 1 &&
+                Math.abs(t.amount - rupees) <= 1,
+            );
+      if (hit && hit.accountId) {
+        usedTransactions.add(hit.id);
+        pairWith = { transactionId: hit.id, accountId: hit.accountId, amount: hit.amount, date: hit.date };
+        kind = 'transfer';
+        other = ctx.accounts.find((a) => a.id === hit.accountId) ?? other;
+        flags.length = 0;
+        flags.push({
+          tone: 'neutral',
+          text: `Loaded from your ${other?.name ?? 'bank'}: Rs ${money2(hit.amount)} for $${money2(row.amount)} (Rs ${money2(round2(hit.amount / row.amount))} per $). Saved once as a transfer.`,
+        });
+      }
+    }
+
     // 2b. Recorded as income/expense from the other account's own statement:
     //     the pair is one transfer between the user's accounts.
-    let pairWith: ImportRow['pairWith'];
     if (!duplicate && !ctx.isUsd && candidates.length) {
       const match = (exact: boolean) =>
         ctx.transactions.find(

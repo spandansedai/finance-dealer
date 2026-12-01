@@ -197,6 +197,8 @@ export function StatementImport({ accounts, transactions, transfers, adjustments
 
   const [fxRate, setFxRate] = useState<FxRateResponse | null>(null);
   const [manualRate, setManualRate] = useState('');
+  /** NRB's USD rates per day over the statement's dates (for card rows without a matching bank payment). */
+  const [nrbDaily, setNrbDaily] = useState<Record<string, { buy: number; sell: number }> | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
 
   const account = accounts.find((a) => a.id === accountId) ?? null;
@@ -210,10 +212,34 @@ export function StatementImport({ accounts, transactions, transfers, adjustments
       .then((r) => r.json() as Promise<FxRateResponse>)
       .then((data) => !cancelled && setFxRate(data))
       .catch(() => !cancelled && setFxRate({ success: false }));
+    const dates = rows.map((r) => r.date).filter((d) => ISO_DATE.test(d)).sort();
+    if (dates.length) {
+      // From a week earlier: NRB publishes no rate on holidays, so use the last one before.
+      // NRB serves up to 95 days at a time; older rows then fall back to today's rate.
+      const last = dates[dates.length - 1];
+      const earliest = Math.max(Date.parse(dates[0]) - 7 * 86_400_000, Date.parse(last) - 95 * 86_400_000);
+      const from = new Date(earliest).toISOString().slice(0, 10);
+      fetch(`/api/fx-rate/history?from=${from}&to=${last}`)
+        .then((r) => r.json() as Promise<{ success: boolean; rates?: Record<string, { buy: number; sell: number }> }>)
+        .then((data) => !cancelled && setNrbDaily(data.success && data.rates ? data.rates : null))
+        .catch(() => !cancelled && setNrbDaily(null));
+    }
     return () => {
       cancelled = true;
     };
+    // Rows are only read for their date range when review starts.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isUsd, step]);
+
+  /** NRB's selling rate on a date (or the last published day before it); banks load the card near it. */
+  const nrbSellOn = (date: string): { rate: number; date: string } | null => {
+    if (!nrbDaily) return null;
+    const day = Object.keys(nrbDaily)
+      .filter((d) => d <= date)
+      .sort()
+      .pop();
+    return day ? { rate: nrbDaily[day].sell, date: day } : null;
+  };
 
   const close = () => {
     setFile(null);
@@ -597,6 +623,24 @@ export function StatementImport({ accounts, transactions, transfers, adjustments
       exchangeRateStatus: null,
       verified: markVerified,
     });
+    // Card loads paired with the bank's payment, with the rupees-per-dollar each cost.
+    const loads = isUsd
+      ? selected
+          .filter((r) => r.kind === 'transfer' && r.direction === 'in' && r.pairWith && r.amount > 0)
+          .map((r) => ({ usd: r.amount, date: r.date, rate: r.pairWith!.amount / r.amount, used: false }))
+          .sort((a, b) => a.date.localeCompare(b.date))
+      : [];
+    /** The load that paid for a card payment: same dollars on or before that day, else the latest load before it. */
+    const fundingLoad = (r: ImportRow) => {
+      if (r.direction !== 'out' || loads.length === 0) return null;
+      const before = loads.filter((l) => l.date <= r.date);
+      const exact = before.filter((l) => !l.used && Math.abs(l.usd - r.amount) < 0.005).pop();
+      if (exact) {
+        exact.used = true;
+        return exact;
+      }
+      return before.pop() ?? null;
+    };
     for (const f of transferFixes) {
       payload.transferAmountFixes.push({ id: f.transferId, amount: f.newAmount });
       payload.transactions.push(feeEntry(f.fromAccountId, f.fee, f.date));
@@ -615,8 +659,12 @@ export function StatementImport({ accounts, transactions, transfers, adjustments
       if (r.kind === 'transfer') {
         // Paired with the other statement's entry: replace it, and split out any fee.
         const pair = r.pairWith && r.pairWith.accountId === r.otherAccountId ? r.pairWith : null;
-        const moved = pair ? Math.min(r.amount, pair.amount) : r.amount;
-        if (pair) {
+        // Dollar Card load: the transfer is the rupees the bank charged (r.amount is USD).
+        const unpairedRate = manualRate ? usdRate : nrbSellOn(r.date)?.rate ?? usdRate;
+        const moved = pair ? (isUsd ? pair.amount : Math.min(r.amount, pair.amount)) : isUsd && unpairedRate ? r.amount * unpairedRate : r.amount;
+        if (pair && isUsd) {
+          payload.replaceTransactionIds.push(pair.transactionId);
+        } else if (pair) {
           payload.replaceTransactionIds.push(pair.transactionId);
           const fee = Math.abs(r.amount - pair.amount);
           if (fee >= 0.01) payload.transactions.push(feeEntry(r.direction === 'out' ? account.id : r.otherAccountId, fee, r.date));
@@ -631,7 +679,13 @@ export function StatementImport({ accounts, transactions, transfers, adjustments
         });
         continue;
       }
-      const npr = isUsd && usdRate ? Number((r.amount * usdRate).toFixed(2)) : Math.round(r.amount * 100) / 100;
+      // Card spending is converted at the rate the user actually paid when loading
+      // the card (the load that funded it), so the card's rupee balance comes out exact.
+      // Otherwise NRB's selling rate on the day (a typed rate overrides both).
+      const load = isUsd ? fundingLoad(r) : null;
+      const daily = isUsd && !manualRate && !load ? nrbSellOn(r.date) : null;
+      const rate = load ? load.rate : daily ? daily.rate : usdRate;
+      const npr = isUsd && rate ? Number((r.amount * rate).toFixed(2)) : Math.round(r.amount * 100) / 100;
       payload.transactions.push({
         type: r.direction === 'in' ? 'income' : 'expense',
         amount: npr,
@@ -641,9 +695,9 @@ export function StatementImport({ accounts, transactions, transfers, adjustments
         accountId: account.id,
         originalAmount: isUsd ? r.amount : null,
         originalCurrency: isUsd ? 'USD' : null,
-        exchangeRate: isUsd ? usdRate : null,
-        exchangeRateDate: isUsd ? (rateStatus === 'manual' ? r.date : fxRate?.asOf ?? r.date) : null,
-        exchangeRateStatus: isUsd ? rateStatus : null,
+        exchangeRate: isUsd ? rate : null,
+        exchangeRateDate: isUsd ? (load ? load.date : daily ? daily.date : rateStatus === 'manual' ? r.date : fxRate?.asOf ?? r.date) : null,
+        exchangeRateStatus: isUsd ? (load ? 'manual' : daily ? 'live' : rateStatus) : null,
         verified: markVerified,
       });
     }
@@ -1204,7 +1258,9 @@ export function StatementImport({ accounts, transactions, transfers, adjustments
                     />
                   </div>
                   <FieldHint>
-                    {fxRate?.success && fxRate.buy
+                    {nrbDaily
+                      ? 'Card loads matched to your bank use the rupees the bank charged; other rows use NRB’s selling rate on their date. Type a rate to use one rate for everything.'
+                      : fxRate?.success && fxRate.buy
                       ? `NRB buying rate ${fxRate.buy}${fxRate.stale ? ' (not today’s)' : ''}. Type a rate to override it.`
                       : fxRate
                         ? 'The NRB rate is unavailable. Enter a rate to continue.'
