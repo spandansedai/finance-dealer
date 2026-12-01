@@ -54,4 +54,6 @@ export interface ParsedStatement {
   warnings: string[];
   /** Text from above the transaction table (account holder, bank name...). */
   headerText: string;
+  /** 'table' when column headings were found; 'lines' when rows were guessed line by line. */
+  layout?: 'table' | 'lines';
 }

@@ -492,11 +492,13 @@ export default function ExpensesPage() {
   const handleImportStatement = async ({
     transactions: newTransactions,
     transfers: newTransfers,
+    adjustments: newAdjustments,
   }: StatementImportPayload): Promise<{ error?: string }> => {
     if (!userId) {
       // Guest mode: the in-memory sample book, never Supabase.
       newTransactions.forEach((tx) => addGuestTransaction(tx));
       newTransfers.forEach((tr) => addGuestTransfer(tr));
+      newAdjustments.forEach((adj) => addGuestAdjustment(adj));
       return {};
     }
 
@@ -565,9 +567,40 @@ export default function ExpensesPage() {
       insertedTransfers = data.map(rowToTransfer);
     }
 
+    let insertedAdjustments: BalanceAdjustment[] = [];
+    if (newAdjustments.length) {
+      const { data, error } = await supabase
+        .from('balance_adjustments')
+        .insert(
+          newAdjustments.map((adj) => ({
+            user_id: userId,
+            account_id: adj.accountId,
+            amount: adj.amount,
+            date: adj.date,
+            note: (adj.note ?? '').slice(0, 250),
+            verified: Boolean(adj.verified),
+          })),
+        )
+        .select('id, account_id, amount, date, note, verified, created_at');
+      if (error || !data) {
+        // All-or-nothing: take back the entries and transfers saved a moment ago.
+        const undo = await Promise.all([
+          insertedTx.length ? supabase.from('transactions').delete().in('id', insertedTx.map((tx) => tx.id)) : null,
+          insertedTransfers.length ? supabase.from('transfers').delete().in('id', insertedTransfers.map((tr) => tr.id)) : null,
+        ]);
+        if (undo.some((r) => r?.error)) {
+          await Promise.all([loadTransactions(), loadAccountData()]);
+          return { error: 'The opening balance could not be saved, and some imported entries could not be removed again. Check the list before importing this statement again.' };
+        }
+        return { error: 'Could not save the opening balance. Nothing from this statement was saved; please try again.' };
+      }
+      insertedAdjustments = data.map(rowToAdjustment);
+    }
+
     const byDateDesc = <T extends { date: string }>(a: T, b: T) => b.date.localeCompare(a.date);
     setDbTransactions((prev) => [...insertedTx, ...prev].sort(byDateDesc));
     setDbTransfers((prev) => [...insertedTransfers, ...prev].sort(byDateDesc));
+    setDbAdjustments((prev) => [...insertedAdjustments, ...prev].sort(byDateDesc));
     setCurrentPage(1);
     return {};
   };
@@ -1659,6 +1692,7 @@ export default function ExpensesPage() {
           accounts={activeAccounts}
           transactions={activeTransactions}
           transfers={activeTransfers}
+          adjustments={activeAdjustments}
           isGuest={isGuest}
           onClose={() => setImportOpen(false)}
           onImport={handleImportStatement}

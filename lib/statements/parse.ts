@@ -19,7 +19,7 @@
 
 import type { ParsedStatement, StatementRow, StatementSource, TextCell, TextLine } from './types';
 
-type Role =
+export type Role =
   | 'date'
   | 'valueDate'
   | 'desc'
@@ -44,11 +44,11 @@ const ROLE_PATTERNS: [Role, RegExp][] = [
   ['desc', /^(description|descriptions|particulars?|narration|narrative|remarks?|details?|transaction\s*details?|purpose|merchant|service|activity|note)$/i],
 ];
 
-const BALANCE_ROW = /\b(opening|closing)\s*balance\b|\bbalance\s*(b\/?f|c\/?f|brought|carried)\b|\b(brought|carried)\s*forward\b|^total(s)?\b/i;
-const FAILED_STATUS = /\b(fail(ed|ure)?|cancel+ed|reversed|declined|rejected|pending|refunded)\b/i;
+export const BALANCE_ROW = /\b(opening|closing)\s*balance\b|\bbalance\s*(b\/?f|c\/?f|brought|carried)\b|\b(brought|carried)\s*forward\b|^total(s)?\b/i;
+export const FAILED_STATUS = /\b(fail(ed|ure)?|cancel+ed|reversed|declined|rejected|pending|refunded)\b/i;
 const FOOTER = /computer\s*(\/|or)?\s*system\s*generated|does not require|notice in writing|end of statement|page\s*\d+\s*(of|\/)\s*\d+/i;
 
-function roleOf(text: string): Role | null {
+export function roleOf(text: string): Role | null {
   const clean = text.replace(/[\s.:]+$/g, '').replace(/\s+/g, ' ').trim();
   for (const [role, pattern] of ROLE_PATTERNS) {
     if (pattern.test(clean)) return role;
@@ -64,7 +64,7 @@ const MONTHS: Record<string, number> = {
   jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, sept: 9, oct: 10, nov: 11, dec: 12,
 };
 
-type DayOrder = 'dmy' | 'mdy';
+export type DayOrder = 'dmy' | 'mdy';
 
 interface DateHit {
   iso: string;
@@ -158,8 +158,8 @@ export function parseMoney(text: string): Money | null {
   return { value, sign };
 }
 
-const round2 = (n: number) => Math.round(n * 100) / 100;
-const near = (a: number, b: number) => Math.abs(a - b) < 0.015;
+export const round2 = (n: number) => Math.round(n * 100) / 100;
+export const near = (a: number, b: number) => Math.abs(a - b) < 0.015;
 
 /* ------------------------------------------------------------------ */
 /* Header + columns                                                    */
@@ -405,7 +405,7 @@ function parseLoose(lines: TextLine[], order: DayOrder): Draft[] {
 /* Source detection                                                    */
 /* ------------------------------------------------------------------ */
 
-function detectSource(headerText: string): StatementSource {
+export function detectSource(headerText: string): StatementSource {
   const t = headerText.toLowerCase();
   if (/dollar\s*card|prepaid\s*usd|usd\s*card/.test(t)) return 'dollar_card';
   if (/\besewa\b|e-sewa/.test(t)) return 'esewa';
@@ -452,7 +452,9 @@ export function parseStatement(lines: TextLine[]): ParsedStatement {
     .join('\n');
 
   let drafts = headers.length ? parseWithHeader(lines, headers, order) : [];
+  let layout: ParsedStatement['layout'] = 'table';
   if (drafts.length === 0) {
+    layout = 'lines';
     drafts = parseLoose(lines, order);
     if (drafts.length) warnings.push('No column headings were recognised, so rows were read line by line. Check directions carefully.');
   }
@@ -594,5 +596,6 @@ export function parseStatement(lines: TextLine[]): ParsedStatement {
     period: dates.length ? { from: dates[0], to: dates[dates.length - 1] } : null,
     warnings,
     headerText,
+    layout,
   };
 }
