@@ -493,12 +493,16 @@ export default function ExpensesPage() {
     transactions: newTransactions,
     transfers: newTransfers,
     adjustments: newAdjustments,
-  }: StatementImportPayload): Promise<{ error?: string }> => {
+    replaceTransactionIds,
+    transferAmountFixes,
+  }: StatementImportPayload): Promise<{ error?: string; warning?: string }> => {
     if (!userId) {
       // Guest mode: the in-memory sample book, never Supabase.
       newTransactions.forEach((tx) => addGuestTransaction(tx));
       newTransfers.forEach((tr) => addGuestTransfer(tr));
       newAdjustments.forEach((adj) => addGuestAdjustment(adj));
+      transferAmountFixes.forEach((fix) => updateGuestTransfer(fix.id, { amount: fix.amount }));
+      replaceTransactionIds.forEach((id) => deleteGuestTransaction(id));
       return {};
     }
 
@@ -597,9 +601,30 @@ export default function ExpensesPage() {
       insertedAdjustments = data.map(rowToAdjustment);
     }
 
+    // Last: the other statement's entries that became transfers, and fee corrections.
+    // Everything new is already saved, so a failure here is reported, not rolled back.
+    let followUpError: string | undefined;
+    for (const fix of transferAmountFixes) {
+      const { error } = await supabase.from('transfers').update({ amount: fix.amount }).eq('id', fix.id);
+      if (error) followUpError = 'Some transfer fees could not be corrected. Check transfers between your accounts.';
+    }
+    if (replaceTransactionIds.length) {
+      const { error } = await supabase.from('transactions').delete().in('id', replaceTransactionIds).eq('verified', false);
+      if (error) followUpError = 'Some entries that are now transfers could not be removed. Check for doubled entries.';
+    }
+    if (followUpError) {
+      // The new entries are saved; reload so the list shows exactly what is stored.
+      await Promise.all([loadTransactions(), loadAccountData()]);
+      return { warning: followUpError };
+    }
+
     const byDateDesc = <T extends { date: string }>(a: T, b: T) => b.date.localeCompare(a.date);
-    setDbTransactions((prev) => [...insertedTx, ...prev].sort(byDateDesc));
-    setDbTransfers((prev) => [...insertedTransfers, ...prev].sort(byDateDesc));
+    const replaced = new Set(replaceTransactionIds);
+    const fixed = new Map(transferAmountFixes.map((f) => [f.id, f.amount]));
+    setDbTransactions((prev) => [...insertedTx, ...prev.filter((tx) => !replaced.has(tx.id))].sort(byDateDesc));
+    setDbTransfers((prev) =>
+      [...insertedTransfers, ...prev.map((tr) => (fixed.has(tr.id) ? { ...tr, amount: fixed.get(tr.id)! } : tr))].sort(byDateDesc),
+    );
     setDbAdjustments((prev) => [...insertedAdjustments, ...prev].sort(byDateDesc));
     setCurrentPage(1);
     return {};

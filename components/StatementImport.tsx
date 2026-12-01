@@ -23,6 +23,7 @@ import {
   classifyRows,
   suggestCategory,
   type ImportRow,
+  type TransferFix,
 } from '@/lib/statements/classify';
 import type { ParsedStatement } from '@/lib/statements/types';
 import {
@@ -68,6 +69,10 @@ export interface StatementImportPayload {
   transfers: Omit<AccountTransfer, 'id'>[];
   /** At most one: the statement's opening balance, so the account starts where the bank does. */
   adjustments: Omit<BalanceAdjustment, 'id'>[];
+  /** Income/expense entries from the other account's statement that are now part of a transfer. */
+  replaceTransactionIds: string[];
+  /** Existing transfers set to the amount that arrived (the fee is saved as an expense). */
+  transferAmountFixes: { id: string; amount: number }[];
 }
 
 interface Props {
@@ -79,7 +84,7 @@ interface Props {
   isGuest: boolean;
   onClose: () => void;
   /** Saves the reviewed rows. Resolve with an error message to keep the dialog open. */
-  onImport: (payload: StatementImportPayload) => Promise<{ error?: string }>;
+  onImport: (payload: StatementImportPayload) => Promise<{ error?: string; warning?: string }>;
 }
 
 interface FxRateResponse {
@@ -118,6 +123,8 @@ export function StatementImport({ accounts, transactions, transfers, adjustments
   const [step, setStep] = useState<'pick' | 'map' | 'review' | 'done'>('pick');
   const [accountId, setAccountId] = useState(accounts[0]?.id ?? '');
   const [file, setFile] = useState<File | null>(null);
+  /** Every picked file; more than one only for the pages of one statement saved as images. */
+  const [pickedFiles, setPickedFiles] = useState<File[]>([]);
   const [password, setPassword] = useState('');
   const [needsPassword, setNeedsPassword] = useState(false);
   const [readError, setReadError] = useState<{ text: string; tone: 'warn' | 'loss' } | null>(null);
@@ -128,10 +135,16 @@ export function StatementImport({ accounts, transactions, transfers, adjustments
   const [statement, setStatement] = useState<ParsedStatement | null>(null);
   const [rows, setRows] = useState<ImportRow[]>([]);
   const [skippedDuplicates, setSkippedDuplicates] = useState(0);
+  const [transferFixes, setTransferFixes] = useState<TransferFix[]>([]);
   const [markVerified, setMarkVerified] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const [savedSummary, setSavedSummary] = useState<{ transactions: number; transfers: number; opening: number | null } | null>(null);
+  const [savedSummary, setSavedSummary] = useState<{
+    transactions: number;
+    transfers: number;
+    opening: number | null;
+    warning?: string;
+  } | null>(null);
   // Statement opening/closing balance, editable in case one wasn't read.
   const [openingInput, setOpeningInput] = useState('');
   const [closingInput, setClosingInput] = useState('');
@@ -204,6 +217,7 @@ export function StatementImport({ accounts, transactions, transfers, adjustments
 
   const close = () => {
     setFile(null);
+    setPickedFiles([]);
     setStatement(null);
     setRows([]);
     setSheet(null);
@@ -214,8 +228,10 @@ export function StatementImport({ accounts, transactions, transfers, adjustments
     onClose();
   };
 
-  const chooseFile = (picked: File | null) => {
-    setFile(picked);
+  const chooseFiles = (list: FileList | null) => {
+    const picked = list ? Array.from(list) : [];
+    setPickedFiles(picked);
+    setFile(picked[0] ?? null);
     setNeedsPassword(false);
     setPassword('');
     setReadError(null);
@@ -232,8 +248,12 @@ export function StatementImport({ accounts, transactions, transfers, adjustments
       setReadError({ text: 'Choose a statement PDF, image, Excel or CSV file.', tone: 'loss' });
       return;
     }
+    if (pickedFiles.length > 1 && !pickedFiles.every(isImage)) {
+      setReadError({ text: 'Choose several files only for the pages of one statement saved as images (PNG, JPG). Otherwise pick one file.', tone: 'loss' });
+      return;
+    }
     if (isImage(file)) {
-      await openImage(file);
+      await openImage(pickedFiles.length ? pickedFiles : [file]);
       return;
     }
     if (isSpreadsheet(file)) {
@@ -306,16 +326,17 @@ export function StatementImport({ accounts, transactions, transfers, adjustments
     setStatement(parsed);
     setRows(reviewed);
     setSkippedDuplicates(classified.exactDuplicates);
+    setTransferFixes(classified.transferFixes);
     setSheetProblems(problems);
     setStep('review');
   };
 
-  const openImage = async (picked: File) => {
+  const openImage = async (picked: File[]) => {
     setReading(true);
     setOcrProgress(0);
     try {
-      const { readStatementImage } = await import('@/lib/statements/readImage');
-      const result = await readStatementImage(picked, setOcrProgress);
+      const { readStatementImages } = await import('@/lib/statements/readImage');
+      const result = await readStatementImages(picked, setOcrProgress);
       if (!result.ok) {
         setReadError({ text: result.message, tone: 'loss' });
         return;
@@ -330,6 +351,7 @@ export function StatementImport({ accounts, transactions, transfers, adjustments
       startReview(result.statement, [], true);
       // The parsed rows are all we keep; drop the image now.
       setFile(null);
+      setPickedFiles([]);
       if (fileInput.current) fileInput.current.value = '';
     } catch {
       setReadError({ text: 'Something went wrong while reading this image. Nothing was saved.', tone: 'loss' });
@@ -368,6 +390,7 @@ export function StatementImport({ accounts, transactions, transfers, adjustments
       setStep('map');
       // The cells are all we keep; drop the file now.
       setFile(null);
+      setPickedFiles([]);
       if (fileInput.current) fileInput.current.value = '';
     } catch {
       setReadError({ text: 'Something went wrong while reading this file. Nothing was saved.', tone: 'loss' });
@@ -492,7 +515,13 @@ export function StatementImport({ accounts, transactions, transfers, adjustments
   const period = periodFrom && periodTo ? { from: periodFrom, to: periodTo } : null;
   const reconciliation = useMemo(() => {
     if (!account || isUsd || !periodFrom || !periodTo || openingValue === null) return null;
-    const newNet = selected.reduce((sum, r) => sum + (r.direction === 'in' ? r.amount : -r.amount), 0);
+    // Fee corrections to existing transfers also move this account's balance.
+    const fixNet = transferFixes.reduce(
+      (sum, f) =>
+        sum + (f.toAccountId === account.id ? f.newAmount - f.oldAmount : 0) + (f.fromAccountId === account.id ? f.oldAmount - f.newAmount - f.fee : 0),
+      0,
+    );
+    const newNet = fixNet + selected.reduce((sum, r) => sum + (r.direction === 'in' ? r.amount : -r.amount), 0);
     return reconcile({
       accountId: account.id,
       from: periodFrom,
@@ -503,7 +532,7 @@ export function StatementImport({ accounts, transactions, transfers, adjustments
       applyOpening,
       book: { transactions, transfers, adjustments },
     });
-  }, [account, isUsd, periodFrom, periodTo, openingValue, closingValue, selected, applyOpening, transactions, transfers, adjustments]);
+  }, [account, isUsd, periodFrom, periodTo, openingValue, closingValue, selected, applyOpening, transactions, transfers, adjustments, transferFixes]);
   const strays = useMemo(
     () =>
       account && periodFrom && periodTo && reconciliation && reconciliation.difference !== null && Math.abs(reconciliation.difference) >= 0.01
@@ -547,7 +576,31 @@ export function StatementImport({ accounts, transactions, transfers, adjustments
       return;
     }
 
-    const payload: StatementImportPayload = { transactions: [], transfers: [], adjustments: [] };
+    const payload: StatementImportPayload = {
+      transactions: [],
+      transfers: [],
+      adjustments: [],
+      replaceTransactionIds: [],
+      transferAmountFixes: [],
+    };
+    const feeEntry = (accountId: string, amount: number, date: string): Omit<Transaction, 'id'> => ({
+      type: 'expense',
+      amount: Math.round(amount * 100) / 100,
+      category: 'Other Expense',
+      description: 'Transfer fee',
+      date,
+      accountId,
+      originalAmount: null,
+      originalCurrency: null,
+      exchangeRate: null,
+      exchangeRateDate: null,
+      exchangeRateStatus: null,
+      verified: markVerified,
+    });
+    for (const f of transferFixes) {
+      payload.transferAmountFixes.push({ id: f.transferId, amount: f.newAmount });
+      payload.transactions.push(feeEntry(f.fromAccountId, f.fee, f.date));
+    }
     if (pendingOpening && reconciliation && period) {
       payload.adjustments.push({
         accountId: account.id,
@@ -560,10 +613,18 @@ export function StatementImport({ accounts, transactions, transfers, adjustments
     for (const r of selected) {
       const description = r.description.trim().slice(0, MAX_TEXT);
       if (r.kind === 'transfer') {
+        // Paired with the other statement's entry: replace it, and split out any fee.
+        const pair = r.pairWith && r.pairWith.accountId === r.otherAccountId ? r.pairWith : null;
+        const moved = pair ? Math.min(r.amount, pair.amount) : r.amount;
+        if (pair) {
+          payload.replaceTransactionIds.push(pair.transactionId);
+          const fee = Math.abs(r.amount - pair.amount);
+          if (fee >= 0.01) payload.transactions.push(feeEntry(r.direction === 'out' ? account.id : r.otherAccountId, fee, r.date));
+        }
         payload.transfers.push({
           fromAccountId: r.direction === 'out' ? account.id : r.otherAccountId,
           toAccountId: r.direction === 'out' ? r.otherAccountId : account.id,
-          amount: Math.round(r.amount * 100) / 100,
+          amount: Math.round(moved * 100) / 100,
           date: r.date,
           note: description,
           verified: markVerified,
@@ -598,6 +659,7 @@ export function StatementImport({ accounts, transactions, transfers, adjustments
       transactions: payload.transactions.length,
       transfers: payload.transfers.length,
       opening: payload.adjustments[0]?.amount ?? null,
+      warning: result.warning,
     });
     setRows([]);
     setStatement(null);
@@ -653,10 +715,11 @@ export function StatementImport({ accounts, transactions, transfers, adjustments
                   id="import-file"
                   type="file"
                   accept="application/pdf,.pdf,image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp,.xlsx,.xls,.csv,text/csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                  onChange={(e) => chooseFile(e.target.files?.[0] ?? null)}
+                  multiple
+                  onChange={(e) => chooseFiles(e.target.files)}
                 />
                 <FieldHint>
-                  PDF e-statements from banks, eSewa, Khalti and Dollar Card; statement images (PNG, JPG) such as GBIME exports, read
+                  PDF e-statements from banks, eSewa, Khalti and Dollar Card; statement images (PNG, JPG) such as GBIME exports (pick all pages together), read
                   on this device with text recognition; or Excel (.xlsx, .xls) and CSV exports.
                 </FieldHint>
               </div>
@@ -745,7 +808,9 @@ export function StatementImport({ accounts, transactions, transfers, adjustments
                     : file && isSpreadsheet(file)
                       ? 'Open spreadsheet'
                       : file && isImage(file)
-                        ? 'Read image'
+                        ? pickedFiles.length > 1
+                          ? `Read ${pickedFiles.length} images as one statement`
+                          : 'Read image'
                         : 'Read statement'}
               </Button>
             </ModalFooter>
@@ -987,7 +1052,7 @@ export function StatementImport({ accounts, transactions, transfers, adjustments
               {statement.totalsMatch === false && (
                 <Notice tone="loss">
                   These rows don&apos;t add up to the statement&apos;s closing balance, so some may be missing or misread. Compare
-                  them with the PDF before saving.
+                  them with the statement before saving.
                 </Notice>
               )}
               {statement.warnings
@@ -997,6 +1062,14 @@ export function StatementImport({ accounts, transactions, transfers, adjustments
                     {w}
                   </Notice>
                 ))}
+              {transferFixes.length > 0 && (
+                <Notice>
+                  {transferFixes.length === 1 ? 'A transfer' : `${transferFixes.length} transfers`} already in your book included the
+                  sender&apos;s fee ({transferFixes.map((f) => `Rs ${money(f.oldAmount)} → ${money(f.newAmount)}`).join(', ')}). On save{' '}
+                  {transferFixes.length === 1 ? 'it is' : 'they are'} set to what arrived, and the difference is saved as a transfer
+                  fee.
+                </Notice>
+              )}
               {skippedDuplicates > 0 && (
                 <Notice>
                   {skippedDuplicates} {skippedDuplicates === 1 ? 'row is' : 'rows are'} already in your book (same date, amount and
@@ -1292,6 +1365,7 @@ export function StatementImport({ accounts, transactions, transfers, adjustments
                 {savedSummary.opening !== null && `, plus an opening balance adjustment of Rs ${money(savedSummary.opening)}`}
                 {isGuest ? ' to this sample book. They reset when you reload.' : '.'}
               </Notice>
+              {savedSummary.warning && <Notice tone="warn">{savedSummary.warning}</Notice>}
               {skippedDuplicates > 0 && (
                 <FieldHint>
                   {skippedDuplicates} already-recorded {skippedDuplicates === 1 ? 'row was' : 'rows were'} skipped.

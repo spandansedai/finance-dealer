@@ -119,6 +119,9 @@ function fieldOf(header: string): MappedField | null {
     case 'status':
       return 'status';
   }
+  // "Amount(-) Rs" / "Amount(+) Rs" (Khalti): signed column headings.
+  if (/amount|amt/i.test(text) && /\(\s*-\s*\)|\s-\s|−/.test(text)) return 'debit';
+  if (/amount|amt/i.test(text) && /\(\s*\+\s*\)|\s\+\s/.test(text)) return 'credit';
   const t = normaliseHeader(text);
   if (/\b(date|miti)\b/.test(t)) return 'date';
   if (/\b(debit|dr|withdraw\w*|money out|paid out|sent)\b/.test(t)) return 'debit';
@@ -287,6 +290,11 @@ export function applyMapping(sheet: SheetData, mapping: ColumnMapping): SheetPar
     return index === null ? field : columnLabel(sheet, headerRow, index);
   };
 
+  // Wallet exports (Khalti) name the other party in separate From / To columns.
+  const headerTexts = (sheet.rows[headerRow] ?? []).map((c) => normaliseHeader(cellText(c)));
+  const fromCol = headerTexts.findIndex((h) => h === 'from' || h === 'sender');
+  const toCol = headerTexts.findIndex((h) => h === 'to' || h === 'receiver');
+
   for (let r = headerRow + 1; r < sheet.rows.length; r++) {
     const row = sheet.rows[r];
     const rowNumber = sheet.rowNumbers[r];
@@ -318,6 +326,16 @@ export function applyMapping(sheet: SheetData, mapping: ColumnMapping): SheetPar
     const status = cellText(get('status'));
     if (status && FAILED_STATUS.test(status)) {
       problems.push({ rowNumber, kind: 'skipped', reason: `Status is "${status}", so no money moved` });
+      continue;
+    }
+
+    // Summary blocks under the table ("Total 98", "Pending 0"): no date and no money.
+    const anyMoney = (['debit', 'credit', 'amount'] as const).some((f) => {
+      const m = readMoneyCell(get(f));
+      return m !== null && m !== 'bad' && m.value !== 0;
+    });
+    if (!anyMoney && !readDateCell(get('date'), dayOrder, sheet.date1904)) {
+      problems.push({ rowNumber, kind: 'skipped', reason: 'Summary line, not a transaction' });
       continue;
     }
 
@@ -368,7 +386,14 @@ export function applyMapping(sheet: SheetData, mapping: ColumnMapping): SheetPar
       problems.push({ rowNumber, kind: 'error', reason: capitalise(errors.join('; ') || 'could not be read') });
       continue;
     }
-    drafts.push({ rowNumber, date, description: description || 'Statement entry', amount: round2(amount), direction, balance });
+    // "Bank debit of Rs 94.0" + From "GlobalIME Bank Limited" -> "... (from GlobalIME Bank Limited)".
+    const partyCol = direction === 'in' ? fromCol : toCol;
+    const party = partyCol >= 0 ? cellText(row[partyCol]) : '';
+    const fullDescription =
+      party && !description.toLowerCase().includes(party.toLowerCase())
+        ? `${description || 'Statement entry'} (${direction === 'in' ? 'from' : 'to'} ${party})`
+        : description || 'Statement entry';
+    drafts.push({ rowNumber, date, description: fullDescription, amount: round2(amount), direction, balance });
   }
 
   // Same balance checks as the PDF reader, trying both row orders.
