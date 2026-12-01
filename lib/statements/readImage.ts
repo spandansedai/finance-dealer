@@ -10,9 +10,9 @@
  */
 
 import { groupIntoLines } from './extract';
-import { cleanForOcr } from './ocrPrep';
+import { cleanForOcr, mergeMissingNumbers, wordsFromBlocks, type OcrPlaced } from './ocrPrep';
 import { parseStatement } from './parse';
-import type { ParsedStatement, TextLine } from './types';
+import type { ParsedStatement } from './types';
 
 export type ReadImageResult = { ok: true; statement: ParsedStatement } | { ok: false; message: string };
 
@@ -50,51 +50,31 @@ async function prepare(file: File): Promise<HTMLCanvasElement | null> {
   return canvas;
 }
 
-interface OcrWord {
-  text: string;
-  confidence: number;
-  bbox: { x0: number; y0: number; x1: number; y1: number };
-}
-interface OcrLine {
-  words: OcrWord[];
-  baseline: { y0: number; y1: number };
-}
-interface OcrBlock {
-  paragraphs: { lines: OcrLine[] }[];
+/** "Page: 2 of 2" / "Page 2/3" printed on the image, when OCR read it. */
+function pageNumberOf(words: OcrPlaced[]): number | null {
+  const text = words.map((w) => w.text).join(' ');
+  const m = text.match(/page\s*[:.]?\s*(\d{1,2})\s*(?:of|\/)\s*\d{1,2}/i);
+  return m ? Number(m[1]) : null;
 }
 
-/** OCR words -> the same positioned lines the PDF reader produces. */
-function linesFromBlocks(blocks: OcrBlock[]): { lines: TextLine[]; lowConfidence: number; words: number } {
-  const placed: { text: string; x0: number; x1: number; y: number; size: number }[] = [];
-  let lowConfidence = 0;
-  for (const block of blocks) {
-    for (const paragraph of block.paragraphs) {
-      for (const line of paragraph.lines) {
-        // Words on one OCR line share its baseline, so descenders (g, y, p) don't split lines.
-        const y = (line.baseline.y0 + line.baseline.y1) / 2;
-        for (const word of line.words) {
-          const text = word.text.trim();
-          if (!text) continue;
-          if (word.confidence < 60 && /\d/.test(text)) lowConfidence++;
-          placed.push({ text, x0: word.bbox.x0, x1: word.bbox.x1, y, size: Math.max(8, word.bbox.y1 - word.bbox.y0) });
-        }
-      }
-    }
+/**
+ * Read one statement from one or more images (e.g. a 2-page statement saved
+ * as two PNGs). Pages are put in order by the "Page n of m" they print, so
+ * the opening and closing balance can be checked across the whole statement.
+ */
+export async function readStatementImages(files: File[], onProgress?: (fraction: number) => void): Promise<ReadImageResult> {
+  if (files.length === 0) return { ok: false, message: 'Choose a PNG, JPG or WebP image.' };
+  if (files.length > 10) return { ok: false, message: 'Choose at most 10 images (one statement) at a time.' };
+  for (const file of files) {
+    if (!isStatementImage(file)) return { ok: false, message: `${file.name} is not a PNG, JPG or WebP image.` };
+    if (file.size > MAX_BYTES) return { ok: false, message: `${file.name} is larger than 15 MB. Check it is the right file.` };
   }
-  return { lines: groupIntoLines(placed, 1), lowConfidence, words: placed.length };
-}
 
-export async function readStatementImage(file: File, onProgress?: (fraction: number) => void): Promise<ReadImageResult> {
-  if (!isStatementImage(file)) return { ok: false, message: 'Choose a PNG, JPG or WebP image.' };
-  if (file.size > MAX_BYTES) {
-    return { ok: false, message: 'That image is larger than 15 MB. Check it is the right file.' };
-  }
-  const canvas = await prepare(file);
-  if (!canvas) return { ok: false, message: 'This image could not be opened. It may be damaged; try saving it again.' };
-
-  const { createWorker, OEM } = await import('tesseract.js');
+  const { createWorker, OEM, PSM } = await import('tesseract.js');
   const origin = window.location.origin;
   let worker: Awaited<ReturnType<typeof createWorker>> | null = null;
+  // Progress: each image is an equal share; within it the first pass is 80%.
+  let step = { index: 0, pass: 1 };
   try {
     worker = await createWorker('eng', OEM.LSTM_ONLY, {
       workerPath: `${origin}/ocr/worker.min.js`,
@@ -102,15 +82,46 @@ export async function readStatementImage(file: File, onProgress?: (fraction: num
       langPath: `${origin}/ocr/lang`,
       workerBlobURL: false,
       logger: (m: { status: string; progress: number }) => {
-        if (m.status === 'recognizing text') onProgress?.(m.progress);
+        if (m.status !== 'recognizing text') return;
+        const within = step.pass === 1 ? m.progress * 0.8 : 0.8 + m.progress * 0.2;
+        onProgress?.((step.index + within) / files.length);
       },
     });
-    await worker.setParameters({ preserve_interword_spaces: '1' });
-    const { data } = await worker.recognize(canvas, {}, { blocks: true });
-    const { lines, lowConfidence, words } = linesFromBlocks((data.blocks ?? []) as unknown as OcrBlock[]);
-    if (words < 5) {
-      return { ok: false, message: 'No text could be read from this image. Use a sharp, uncropped screenshot or export of the statement.' };
+
+    const pages: { words: OcrPlaced[]; printed: number | null; order: number }[] = [];
+    for (let i = 0; i < files.length; i++) {
+      const canvas = await prepare(files[i]);
+      if (!canvas) return { ok: false, message: `${files[i].name} could not be opened. It may be damaged; try saving it again.` };
+      try {
+        step = { index: i, pass: 1 };
+        await worker.setParameters({ preserve_interword_spaces: '1', tessedit_pageseg_mode: PSM.AUTO });
+        const first = await worker.recognize(canvas, {}, { blocks: true });
+        const primary = wordsFromBlocks((first.data.blocks ?? []) as unknown as Parameters<typeof wordsFromBlocks>[0]);
+        if (primary.length < 5) {
+          return { ok: false, message: `No text could be read from ${files[i].name}. Use a sharp, uncropped screenshot or export of the statement.` };
+        }
+        // Second pass in sparse-text mode: finds small, isolated figures (a balance
+        // of "0.74", a repeated amount) that the first pass's layout step skips.
+        step = { index: i, pass: 2 };
+        await worker.setParameters({ tessedit_pageseg_mode: PSM.SPARSE_TEXT });
+        const second = await worker.recognize(canvas, {}, { blocks: true });
+        const { words } = mergeMissingNumbers(primary, wordsFromBlocks((second.data.blocks ?? []) as unknown as Parameters<typeof wordsFromBlocks>[0]));
+        pages.push({ words, printed: pageNumberOf(words), order: i });
+      } finally {
+        // Drop the decoded pixels.
+        canvas.width = 0;
+        canvas.height = 0;
+      }
     }
+
+    pages.sort((a, b) => (a.printed ?? Infinity) - (b.printed ?? Infinity) || a.order - b.order);
+    const lines = pages.flatMap((page, n) =>
+      groupIntoLines(
+        page.words.map((w) => ({ text: w.text, x0: w.x0, x1: w.x1, y: w.y, size: w.size })),
+        n + 1,
+      ),
+    );
+    const lowConfidence = pages.reduce((sum, p) => sum + p.words.filter((w) => w.confidence < 60 && /\d/.test(w.text)).length, 0);
     const statement = parseStatement(lines);
     // Guessing rows line by line works for clean PDF text, but on OCR text it
     // produces wrong amounts and directions. Without readable column headings, stop.
@@ -118,21 +129,18 @@ export async function readStatementImage(file: File, onProgress?: (fraction: num
       return {
         ok: false,
         message:
-          "The table's column headings (Date, Description, Withdraw/Deposit, Balance) couldn't be read in this image, so nothing was imported. Use the full-size image rather than a cropped or shrunk copy.",
+          "The table's column headings (Date, Description, Withdraw/Deposit, Balance) couldn't be read, so nothing was imported. Use the full-size image rather than a cropped or shrunk copy.",
       };
     }
     statement.warnings.unshift(
       lowConfidence > 0
-        ? `Read from an image. ${lowConfidence} ${lowConfidence === 1 ? 'number was' : 'numbers were'} hard to read; compare every amount and date with the image before saving.`
-        : 'Read from an image. Compare amounts and dates with the image before saving.',
+        ? `Read from ${files.length === 1 ? 'an image' : `${files.length} images`}. ${lowConfidence} ${lowConfidence === 1 ? 'number was' : 'numbers were'} hard to read; compare every amount and date with the image before saving.`
+        : `Read from ${files.length === 1 ? 'an image' : `${files.length} images`}. Compare amounts and dates with the image before saving.`,
     );
     return { ok: true, statement };
   } catch {
     return { ok: false, message: 'The image could not be read. Nothing was saved.' };
   } finally {
     await worker?.terminate().catch(() => undefined);
-    // Drop the decoded pixels.
-    canvas.width = 0;
-    canvas.height = 0;
   }
 }

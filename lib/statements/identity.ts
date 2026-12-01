@@ -14,7 +14,7 @@
 import type { Account } from '@/types';
 
 export interface OwnIdentity {
-  /** The user's name as banks print it, e.g. "Spandan Sedai". */
+  /** The user's name as banks print it, e.g. "Ram Bahadur Thapa". */
   names: string[];
   /** Per account: IDs that appear on statements (wallet ID, phone, account number). */
   byAccount: Record<string, string[]>;
@@ -116,9 +116,13 @@ const words = (text: string) => text.toLowerCase().match(/[a-z]+/g) ?? [];
 /** All words of one of the user's names appear in the description. */
 export function mentionsOwnName(description: string, names: string[]): boolean {
   const have = new Set(words(description));
+  const squashed = description.toLowerCase().replace(/[^a-z]/g, '');
   return names.some((name) => {
     const parts = words(name).filter((w) => w.length >= 2);
-    return parts.length >= 2 && parts.every((w) => have.has(w));
+    if (parts.length >= 2 && parts.every((w) => have.has(w))) return true;
+    // Banks cut names short ("...:BOALNPKA:RAMBAH" for Ram Bahadur): a long enough start of the full name counts.
+    const full = parts.join('');
+    return full.length >= 8 && [...have].some((w) => w.length >= 6 && full.startsWith(w) && squashed.includes(w));
   });
 }
 
@@ -129,7 +133,7 @@ function accountsNamedIn(description: string, accounts: Account[]): Account[] {
   const have = new Set(words(description));
   return accounts.filter((a) => {
     const distinctive = words(a.name).filter((w) => w.length >= 4 && !GENERIC.has(w));
-    return distinctive.length > 0 && distinctive.some((w) => have.has(w));
+    return (distinctive.length > 0 && distinctive.some((w) => have.has(w))) || nameAppears(description, a);
   });
 }
 
@@ -138,6 +142,33 @@ function accountsNamedIn(description: string, accounts: Account[]): Account[] {
  * "Fund Trf to NABIL BANK LTD (ESEW-..." names eSewa's bank, not the user's.
  */
 export const WALLET_ROUTE = /\(?\s*esew-|e-?sewa|khalti|ime\s*pay|fonepay/i;
+
+/**
+ * Bank codes printed on Nepali statements (SWIFT style), by a word of the bank's
+ * name. NIC Asia still uses Bank of Asia's code, BOALNPKA.
+ */
+const BANK_CODES: [RegExp, RegExp][] = [
+  [/global\s*ime|gibl/i, /glbbnpka/i],
+  [/siddhartha/i, /siddnpka/i],
+  [/nic\s*asia|\bnic\b/i, /boalnpka|nicenpka/i],
+  [/nabil/i, /narbnpka/i],
+  [/\bnmb\b/i, /nmbbnpka/i],
+  [/prabhu/i, /prvunpka/i],
+];
+
+const isWalletAccount = (account: Account) => account.type === 'wallet' || /e-?sewa|khalti|ime\s*pay|wallet/i.test(account.name);
+
+/** The account's distinctive name is in the text ("GlobalIME" matches "Global IME"; "ESEW-" matches eSewa; bank codes). */
+export function nameAppears(description: string, account: Account): boolean {
+  const squashed = description.toLowerCase().replace(/[^a-z]/g, '');
+  const name = account.name.toLowerCase();
+  if (/e-?sewa/.test(name) && /esew/.test(squashed)) return true;
+  if (BANK_CODES.some(([bank, code]) => bank.test(account.name) && code.test(description))) return true;
+  const key = words(account.name)
+    .filter((w) => !GENERIC.has(w))
+    .join('');
+  return key.length >= 4 && squashed.includes(key);
+}
 
 export type OwnMatch =
   | { account: Account; reason: 'id'; id: string }
@@ -148,9 +179,19 @@ export type OwnMatch =
  * by the user's own details only. null when nothing ties it to them.
  */
 export function matchOwnAccount(description: string, others: Account[], identity: OwnIdentity): OwnMatch | null {
+  // One ID can belong to several accounts (eSewa and Khalti both use the phone
+  // number): then the account named in the row wins ("ESEW-..." -> eSewa).
+  const hits: { account: Account; id: string }[] = [];
   for (const account of others) {
     const id = findOwnId(description, identity.byAccount[account.id] ?? []);
-    if (id) return { account, reason: 'id', id };
+    // A wallet ID is the phone number, which banks also print as "who made this
+    // payment" on almost every row. It only means the wallet when the row names it
+    // ("MOS:eSewa:98...:Transfer"), not on "MOS:NCELL:98..." or a card payment.
+    if (id && (!isWalletAccount(account) || nameAppears(description, account))) hits.push({ account, id });
+  }
+  if (hits.length) {
+    const named = hits.find((h) => nameAppears(description, h.account)) ?? hits[0];
+    return { account: named.account, reason: 'id', id: named.id };
   }
   // A bank named on a wallet row is the wallet's bank: never the user's account.
   if (identity.names.length && !WALLET_ROUTE.test(description) && mentionsOwnName(description, identity.names)) {

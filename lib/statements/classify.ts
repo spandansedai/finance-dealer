@@ -8,7 +8,7 @@
 
 import type { Account, AccountTransfer, Transaction } from '@/types';
 import type { StatementRow } from './types';
-import { EMPTY_IDENTITY, maskId, matchOwnAccount, mentionsOwnName, type OwnIdentity } from './identity';
+import { EMPTY_IDENTITY, maskId, matchOwnAccount, mentionsOwnName, nameAppears, type OwnIdentity } from './identity';
 
 export const INCOME_CATEGORIES = ['Salary', 'Side Hustle', 'Bonus / Allowance', 'Dividend & Returns', 'Freelance', 'Other Income'];
 export const EXPENSE_CATEGORIES = [
@@ -108,10 +108,36 @@ export interface ImportRow {
   /** Why the row starts unticked or needs a look. */
   flags: { tone: 'warn' | 'loss' | 'neutral'; text: string }[];
   balanceOk: boolean | null;
+  /**
+   * The same movement already in the book as income/expense on the other
+   * account (imported from that account's statement). Saved as a transfer, it
+   * replaces that entry, so the money is counted once.
+   */
+  pairWith?: { transactionId: string; accountId: string; amount: number; date: string };
+}
+
+/**
+ * An existing transfer whose amount is the receiver's figure or the sender's
+ * figure including a fee (NIC sends 2,010, Global IME receives 2,000). Saving
+ * sets it to what arrived and records the difference as a fee on the sender.
+ */
+export interface TransferFix {
+  transferId: string;
+  fromAccountId: string;
+  toAccountId: string;
+  oldAmount: number;
+  newAmount: number;
+  fee: number;
+  date: string;
 }
 
 const daysBetween = (a: string, b: string) => Math.abs(Date.parse(a) - Date.parse(b)) / 86_400_000;
 const sameMoney = (a: number, b: number) => Math.abs(a - b) < 0.01;
+const round2 = (n: number) => Math.round(n * 100) / 100;
+const money2 = (n: number) => n.toLocaleString('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+/** Sender's figure may include a transfer fee: up to Rs 30 and under 5%. */
+const withinFee = (sent: number, received: number) =>
+  sent >= received - 0.005 && sent - received <= 30 && sent - received <= received * 0.05;
 
 /** Start of the window the monthly cleanup keeps (first day of last month, Nepal time). */
 export function retentionCutoff(now = new Date()): string {
@@ -144,6 +170,8 @@ export interface ClassifyResult {
   rows: ImportRow[];
   /** Rows skipped because the book already has the same date + amount + description. */
   exactDuplicates: number;
+  /** Existing transfers to correct for a fee (see TransferFix). */
+  transferFixes: TransferFix[];
 }
 
 export function classifyRows(rows: StatementRow[], ctx: ClassifyContext): ClassifyResult {
@@ -159,6 +187,9 @@ export function classifyRows(rows: StatementRow[], ctx: ClassifyContext): Classi
   }
   for (const t of ctx.transfers) bump(exactKey(t.date, t.amount, t.note));
   let exactDuplicates = 0;
+  const transferFixes: TransferFix[] = [];
+  const usedTransfers = new Set<string>();
+  const usedTransactions = new Set<string>();
 
   const proposed = rows.map((row, i) => {
     const flags: ImportRow['flags'] = [];
@@ -176,7 +207,7 @@ export function classifyRows(rows: StatementRow[], ctx: ClassifyContext): Classi
 
     let kind: ImportRow['kind'] = 'transaction';
     let include = true;
-    let other: Account | null = null;
+    let other: Account | null = null as Account | null;
     if (own) {
       kind = 'transfer';
       other = own.account;
@@ -234,18 +265,81 @@ export function classifyRows(rows: StatementRow[], ctx: ClassifyContext): Classi
       duplicate = 'exact';
     }
 
-    // 2. The same movement recorded as a transfer from the other statement
-    //    (bank shows "to eSewa", eSewa shows "from bank"), up to a day apart.
-    const duplicateTransfer =
-      duplicate || ctx.isUsd
-        ? undefined
-        : ctx.transfers.find(
-            (t) =>
-              sameMoney(t.amount, row.amount) &&
-              daysBetween(t.date, row.date) <= 1 &&
-              (row.direction === 'out' ? t.fromAccountId === ctx.accountId : t.toAccountId === ctx.accountId),
-          );
-    if (duplicateTransfer) duplicate = 'transfer';
+    // 2. The same movement seen from the other side. Which of the user's
+    //    accounts could be on the other end: the one their details point to,
+    //    else any account the row names (eSewa, a bank or its code).
+    const others2 = ctx.accounts.filter((a) => a.id !== ctx.accountId);
+    const candidates = other
+      ? [other]
+      : selfCounterparty
+        ? []
+        : others2.filter((a) => a.type !== 'cash' && (a.id === guessed?.id || nameAppears(row.description, a)));
+    const sentHere = row.direction === 'out';
+    // 2a. Already a transfer between the two (exact amount, or the sender's figure with a fee).
+    let duplicateTransfer: AccountTransfer | undefined;
+    let fix: TransferFix | null = null;
+    if (!duplicate && !ctx.isUsd) {
+      const touches = (t: AccountTransfer) =>
+        !usedTransfers.has(t.id) &&
+        daysBetween(t.date, row.date) <= 1 &&
+        (sentHere ? t.fromAccountId === ctx.accountId : t.toAccountId === ctx.accountId);
+      duplicateTransfer =
+        ctx.transfers.find((t) => touches(t) && sameMoney(t.amount, row.amount)) ??
+        ctx.transfers.find(
+          (t) =>
+            touches(t) &&
+            candidates.some((c) => c.id === (sentHere ? t.toAccountId : t.fromAccountId)) &&
+            (sentHere ? withinFee(row.amount, t.amount) : withinFee(t.amount, row.amount)),
+        );
+      if (duplicateTransfer) {
+        usedTransfers.add(duplicateTransfer.id);
+        duplicate = 'transfer';
+        const received = Math.min(duplicateTransfer.amount, row.amount);
+        const sent = Math.max(duplicateTransfer.amount, row.amount);
+        if (!sameMoney(sent, received)) {
+          fix = {
+            transferId: duplicateTransfer.id,
+            fromAccountId: duplicateTransfer.fromAccountId,
+            toAccountId: duplicateTransfer.toAccountId,
+            oldAmount: duplicateTransfer.amount,
+            newAmount: received,
+            fee: round2(sent - received),
+            date: duplicateTransfer.date,
+          };
+          transferFixes.push(fix);
+        }
+      }
+    }
+    // 2b. Recorded as income/expense from the other account's own statement:
+    //     the pair is one transfer between the user's accounts.
+    let pairWith: ImportRow['pairWith'];
+    if (!duplicate && !ctx.isUsd && candidates.length) {
+      const match = (exact: boolean) =>
+        ctx.transactions.find(
+          (t) =>
+            !usedTransactions.has(t.id) &&
+            !t.verified &&
+            t.originalAmount == null &&
+            candidates.some((c) => c.id === t.accountId) &&
+            t.type === (sentHere ? 'income' : 'expense') &&
+            daysBetween(t.date, row.date) <= 1 &&
+            (exact ? sameMoney(t.amount, row.amount) : sentHere ? withinFee(row.amount, t.amount) : withinFee(t.amount, row.amount)),
+        );
+      const hit = match(true) ?? match(false);
+      if (hit && hit.accountId) {
+        usedTransactions.add(hit.id);
+        pairWith = { transactionId: hit.id, accountId: hit.accountId, amount: hit.amount, date: hit.date };
+        kind = 'transfer';
+        other = ctx.accounts.find((a) => a.id === hit.accountId) ?? other;
+        const fee = round2(Math.abs(hit.amount - row.amount));
+        // Earlier guesses about this row no longer apply: the other statement proves it.
+        flags.length = 0;
+        flags.push({
+          tone: 'neutral',
+          text: `Same money ${sentHere ? 'arrived in' : 'left'} your ${other?.name ?? 'other account'} on ${hit.date}: saved once as a transfer${fee > 0 ? `, with the Rs ${money2(fee)} difference as a transfer fee` : ''}`,
+        });
+      }
+    }
 
     // 3. Same date, amount and account but worded differently: probably the
     //    same entry with an edited description, but could be a real repeat.
@@ -269,7 +363,11 @@ export function classifyRows(rows: StatementRow[], ctx: ClassifyContext): Classi
       const otherId =
         duplicateTransfer.fromAccountId === ctx.accountId ? duplicateTransfer.toAccountId : duplicateTransfer.fromAccountId;
       const otherName = ctx.accounts.find((a) => a.id === otherId)?.name;
-      flags.unshift({ tone: 'neutral', text: `Already recorded as a transfer${otherName ? ` with ${otherName}` : ''}` });
+      flags.length = 0;
+      flags.push({
+        tone: 'neutral',
+        text: `Already recorded as a transfer${otherName ? ` with ${otherName}` : ''}${fix ? `; it will be corrected to Rs ${money2(fix.newAmount)} plus a Rs ${money2(fix.fee)} transfer fee` : ''}`,
+      });
     } else if (duplicate === 'possible') {
       flags.unshift({ tone: 'warn', text: 'Possible duplicate: same date and amount already on this account' });
     }
@@ -295,8 +393,9 @@ export function classifyRows(rows: StatementRow[], ctx: ClassifyContext): Classi
       otherAccountId: other?.id ?? '',
       flags,
       balanceOk: row.balanceOk,
+      ...(pairWith ? { pairWith } : {}),
     };
   });
 
-  return { rows: proposed, exactDuplicates };
+  return { rows: proposed, exactDuplicates, transferFixes };
 }

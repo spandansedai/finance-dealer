@@ -339,6 +339,10 @@ function parseWithHeader(lines: TextLine[], headers: Header[], order: DayOrder):
       .sort((a, b) => a - b);
     const typicalGap = gaps.length ? gaps[Math.floor(gaps.length / 2)] : 30;
     for (const line of loose) {
+      // "Opening Balance NPR. 100.00" / "Closing Balance ..." / "Total" lines are not
+      // part of the nearest row's description; glued on, they made that row look like
+      // a balance line and it was dropped.
+      if (BALANCE_ROW.test(line.cells.map((c) => c.text).join(' ').trim())) continue;
       const onPage = anchors.filter((a) => a.page === line.page);
       if (onPage.length === 0) continue;
       if (line.y < onPage[0].y - typicalGap * 0.75 || line.y > onPage[onPage.length - 1].y + typicalGap * 0.75) continue;
@@ -416,16 +420,18 @@ export function detectSource(headerText: string): StatementSource {
 
 function detectCurrency(headerText: string, source: StatementSource): 'NPR' | 'USD' {
   if (source === 'dollar_card') return 'USD';
-  const m = headerText.match(/currency\s*:?\s*([A-Z]{3})/i);
-  if (m && m[1].toUpperCase() === 'USD') return 'USD';
+  const m = headerText.match(/currency\s*:?\s*([A-Z0-9$]{3})/i);
+  // "USD", or how text recognition sometimes reads it ("usb", "U5D", "US$").
+  if (m && /^u[s5][dbo0$]$/i.test(m[1])) return 'USD';
   if (/\bamount\s*\(?usd\)?|\(usd\)/i.test(headerText)) return 'USD';
   return 'NPR';
 }
 
 function labelledAmount(text: string, label: RegExp): number | null {
-  const m = text.match(new RegExp(`${label.source}\\s*:?\\s*(?:npr|rs\\.?|usd)?\\s*(-?[\\d,]+(?:\\.\\d+)?)`, 'i'));
+  const m = text.match(new RegExp(`${label.source}\\s*:?\\s*(?:npr|rs|usd)?\\.?\\s*(-?[\\d,]+(?:\\.\\d+)?)`, 'i'));
   if (!m) return null;
-  return parseMoney(m[1])?.value ?? null;
+  // The number is the last group; the label itself may contain groups ("bal(ance)?").
+  return parseMoney(m[m.length - 1])?.value ?? null;
 }
 
 /* ------------------------------------------------------------------ */
@@ -485,6 +491,14 @@ export function parseStatement(lines: TextLine[]): ParsedStatement {
     }
     return true;
   });
+  const noAmount = movements.filter(
+    (d) => !(d.debit?.value || d.credit?.value || d.amount?.value),
+  ).length;
+  if (noAmount) {
+    warnings.push(
+      `${noAmount} dated ${noAmount === 1 ? 'row has' : 'rows have'} no readable amount and ${noAmount === 1 ? 'is' : 'are'} not in this list. Compare with the statement and add ${noAmount === 1 ? 'it' : 'them'} by hand if needed.`,
+    );
+  }
   if (skippedStatus) {
     warnings.push(`${skippedStatus} failed, pending or reversed ${skippedStatus === 1 ? 'entry was' : 'entries were'} left out.`);
   }
