@@ -8,6 +8,7 @@
 
 import type { Account, AccountTransfer, Transaction } from '@/types';
 import type { StatementRow } from './types';
+import { EMPTY_IDENTITY, maskId, matchOwnAccount, mentionsOwnName, type OwnIdentity } from './identity';
 
 export const INCOME_CATEGORIES = ['Salary', 'Side Hustle', 'Bonus / Allowance', 'Dividend & Returns', 'Freelance', 'Other Income'];
 export const EXPENSE_CATEGORIES = [
@@ -24,7 +25,7 @@ export const EXPENSE_CATEGORIES = [
 
 /** Keyword rules, first match wins. Matched against the lower-cased description. */
 const EXPENSE_RULES: [string, RegExp][] = [
-  ['Utilities', /\bnea\b|nea_|electric|bijuli|khanepani|water\s*(bill|supply)|worldlink|vianet|subisu|classic\s*tech|dishhome|ntc\b|nepal\s*telecom|ncell|top\s*-?up|recharge|utility\s*payment|internet|broadband|landline|\bbill\s*pay/],
+  ['Utilities', /esew-\s*utility|\bnea\b|nea_|electric|bijuli|khanepani|water\s*(bill|supply)|worldlink|vianet|subisu|classic\s*tech|dishhome|ntc\b|nepal\s*telecom|ncell|top\s*-?up|recharge|utility\s*payment|internet|broadband|landline|\bbill\s*pay/],
   ['Food & Groceries', /bhat-?bhateni|bigmart|big\s*mart|salesberry|megamart|mega\s*mart|grocery|groceries|mart\b|supermarket|foodmandu|bhojdeals|restaurant|cafe|caf[eé]|bakery|momo|kfc|pizza|burger|food|kitchen|tea\s*house|khaja/],
   ['Transportation', /pathao|indrive|in\s*drive|tootle|uber|taxi|petrol|fuel|diesel|nepal\s*oil|bus\s*(ticket|sewa)|air\s*lines?|airlines|buddha\s*air|yeti|shree\s*airlines|parking|vehicle|bike\s*service/],
   ['Healthcare', /hospital|clinic|pharma|medic|health|dental|diagnostic|lab\b|nursing|polyclinic|insurance\s*premium/],
@@ -53,8 +54,14 @@ export function suggestCategory(description: string, direction: 'in' | 'out'): s
 /** Which of the user's other accounts a row probably moved money to or from. */
 type Counterparty = 'esewa' | 'khalti' | 'cash' | 'dollar_card' | null;
 
+/** A bill (electricity, phone...) paid through a wallet straight from the bank: an expense. */
+export const WALLET_BILL_PAYMENT = /esew-\s*utility|(e-?sewa|khalti)[^a-z]*(utility|bill)\s*pay/i;
+/** eSewa "linked bank" movement: usually a wallet load, sometimes a payment eSewa took from the bank. */
+const ESEWA_LINKED_BANK = /esew-\s*dla\b/i;
+
 export function detectCounterparty(description: string): Counterparty {
   const text = description.toLowerCase();
+  if (WALLET_BILL_PAYMENT.test(text)) return null;
   if (/e-?sewa|\besew\b|esew-/.test(text)) return 'esewa';
   if (/khalti/.test(text)) return 'khalti';
   if (/\batm\b|cash\s*withdraw|self\s*cheque|counter\s*withdraw/.test(text)) return 'cash';
@@ -124,6 +131,8 @@ interface ClassifyContext {
   isUsd: boolean;
   /** Only signed-in books are pruned by the monthly cleanup. */
   pruned: boolean;
+  /** The user's own IDs and name, used to tell their transfers from payments to others. */
+  identity?: OwnIdentity;
 }
 
 /** Lower-case, single-spaced text, so "Fund  Trf" and "fund trf" compare equal. */
@@ -159,12 +168,56 @@ export function classifyRows(rows: StatementRow[], ctx: ClassifyContext): Classi
       (counterparty === 'esewa' && account && /e-?sewa/i.test(account.name)) ||
       (counterparty === 'khalti' && account && /khalti/i.test(account.name)) ||
       (counterparty === 'dollar_card' && account?.type === 'dollar_card');
-    const other = selfCounterparty ? null : findCounterpartyAccount(counterparty, ctx.accounts, ctx.accountId);
+    const identity = ctx.identity ?? EMPTY_IDENTITY;
+    const others = ctx.accounts.filter((a) => a.id !== ctx.accountId);
+    // Strongest evidence first: one of the user's own IDs, or their name plus an account name.
+    const own = matchOwnAccount(row.description, others, identity);
+    const guessed = own || selfCounterparty ? null : findCounterpartyAccount(counterparty, ctx.accounts, ctx.accountId);
 
     let kind: ImportRow['kind'] = 'transaction';
     let include = true;
-    if (other) {
+    let other: Account | null = null;
+    if (own) {
       kind = 'transfer';
+      other = own.account;
+      flags.push({
+        tone: 'neutral',
+        text: `Your own ${own.account.name}: ${own.reason === 'id' ? `matches your ID ${maskId(own.id)}` : 'mentions your name'}`,
+      });
+    } else if (guessed && counterparty) {
+      const label = COUNTERPARTY_LABEL[counterparty];
+      const linkedBank = counterparty === 'esewa' && ESEWA_LINKED_BANK.test(row.description);
+      if (linkedBank) {
+        // No wallet ID is printed on these, so "not your ID" proves nothing.
+        kind = 'transfer';
+        other = guessed;
+        flags.push({
+          tone: 'warn',
+          text: `eSewa linked-bank movement: usually a load into your ${guessed.name}, but it can be a payment eSewa took straight from this bank. Check your eSewa statement; if it was a payment, choose Expense.`,
+        });
+      } else if ((identity.byAccount[guessed.id] ?? []).length > 0 && counterparty !== 'cash') {
+        // The user told us their ID for this account and it isn't here: someone else's wallet.
+        flags.push({
+          tone: 'warn',
+          text: `Mentions ${label} but not your ${guessed.name} ID, so it's treated as money ${row.direction === 'out' ? 'sent to' : 'received from'} someone else. If it was yours, choose Transfer.`,
+        });
+      } else {
+        kind = 'transfer';
+        other = guessed;
+        if (counterparty !== 'cash') {
+          flags.push({
+            tone: 'warn',
+            text: `Guessed as your ${guessed.name} because it mentions ${label}. Add your ${guessed.name} ID under "Your own accounts" to check it's yours.`,
+          });
+        }
+      }
+    } else if (WALLET_BILL_PAYMENT.test(row.description)) {
+      flags.push({ tone: 'neutral', text: 'Bill paid through eSewa straight from this bank, so it is an expense' });
+    } else if (identity.names.length && mentionsOwnName(row.description, identity.names)) {
+      flags.push({
+        tone: 'neutral',
+        text: 'Mentions your name: if this moved money between your own accounts, choose Transfer',
+      });
     } else if (counterparty && !selfCounterparty) {
       flags.push({
         tone: 'warn',
