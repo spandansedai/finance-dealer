@@ -13,6 +13,16 @@
 
 import React, { createContext, useContext, useState } from 'react';
 import { Account, AccountTransfer, BalanceAdjustment, StockHolding, Transaction } from '@/types';
+import {
+  buildDemoAccounts,
+  buildDemoAdjustments,
+  buildDemoHoldings,
+  buildDemoSalaryProfile,
+  buildDemoSavingsGoals,
+  buildDemoTransactions,
+  buildDemoTransfers,
+} from '@/lib/guest/demoData';
+import { calculateHoldingCost } from '@/lib/calculations/finance';
 
 /** Temporary salary-planning data kept only in guest-mode React memory. */
 export interface SalaryProfileDraft {
@@ -70,6 +80,7 @@ interface GuestModeContextType {
     companyName: string;
     shares: number;
     totalPurchasePrice: number;
+    pricePerShare: number;
     currentPrice: number;
     sector?: string;
   }) => void;
@@ -103,14 +114,15 @@ const GuestModeContext = createContext<GuestModeContextType | undefined>(undefin
  */
 export function GuestModeProvider({ children }: { children: React.ReactNode }) {
   // Pure in-memory React state — no localStorage or sessionStorage is used to guarantee
-  // that data automatically resets upon page refresh.
-  const [guestTransactions, setGuestTransactions] = useState<Transaction[]>([]);
-  const [guestAccounts, setGuestAccounts] = useState<Account[]>([]);
-  const [guestTransfers, setGuestTransfers] = useState<AccountTransfer[]>([]);
-  const [guestAdjustments, setGuestAdjustments] = useState<BalanceAdjustment[]>([]);
-  const [guestHoldings, setGuestHoldings] = useState<StockHolding[]>([]);
-  const [guestSalaryProfile, setGuestSalaryProfile] = useState<SalaryProfileDraft | null>(null);
-  const [guestSavingsGoals, setGuestSavingsGoals] = useState<SavingsGoalDraft[]>([]);
+  // that data automatically resets upon page refresh. Each session opens on the
+  // sample book from lib/guest/demoData so every feature has something to show.
+  const [guestTransactions, setGuestTransactions] = useState<Transaction[]>(buildDemoTransactions);
+  const [guestAccounts, setGuestAccounts] = useState<Account[]>(buildDemoAccounts);
+  const [guestTransfers, setGuestTransfers] = useState<AccountTransfer[]>(buildDemoTransfers);
+  const [guestAdjustments, setGuestAdjustments] = useState<BalanceAdjustment[]>(buildDemoAdjustments);
+  const [guestHoldings, setGuestHoldings] = useState<StockHolding[]>(buildDemoHoldings);
+  const [guestSalaryProfile, setGuestSalaryProfile] = useState<SalaryProfileDraft | null>(buildDemoSalaryProfile);
+  const [guestSavingsGoals, setGuestSavingsGoals] = useState<SavingsGoalDraft[]>(buildDemoSavingsGoals);
 
   /**
    * Adds an income or expense transaction to guest memory.
@@ -207,6 +219,7 @@ export function GuestModeProvider({ children }: { children: React.ReactNode }) {
     companyName: string;
     shares: number;
     totalPurchasePrice: number;
+    pricePerShare: number;
     currentPrice: number;
     sector?: string;
   }) => {
@@ -214,13 +227,18 @@ export function GuestModeProvider({ children }: { children: React.ReactNode }) {
       const existing = prev.find((h) => h.symbol === buy.symbol);
       if (existing) {
         const combinedShares = existing.shares + buy.shares;
-        const combinedInvested = existing.shares * existing.averagePurchasePrice + buy.totalPurchasePrice;
+        // Buy price stays a per-share trade price (blended by quantity); cost is
+        // what was actually paid, charges included.
+        const combinedAvgPrice =
+          (existing.shares * existing.averagePurchasePrice + buy.shares * buy.pricePerShare) / combinedShares;
+        const combinedCost = calculateHoldingCost(existing) + buy.totalPurchasePrice;
         return prev.map((h) =>
           h.id === existing.id
             ? {
                 ...h,
                 shares: combinedShares,
-                averagePurchasePrice: combinedInvested / combinedShares,
+                averagePurchasePrice: combinedAvgPrice,
+                totalCost: combinedCost,
                 currentPrice: buy.currentPrice,
                 sector: h.sector ?? buy.sector,
               }
@@ -233,7 +251,8 @@ export function GuestModeProvider({ children }: { children: React.ReactNode }) {
         symbol: buy.symbol,
         companyName: buy.companyName,
         shares: buy.shares,
-        averagePurchasePrice: buy.totalPurchasePrice / buy.shares,
+        averagePurchasePrice: buy.pricePerShare,
+        totalCost: buy.totalPurchasePrice,
         currentPrice: buy.currentPrice,
         sector: buy.sector,
       };
@@ -242,23 +261,24 @@ export function GuestModeProvider({ children }: { children: React.ReactNode }) {
   };
 
   /**
-   * Records a sell against an existing guest holding. The average cost per
-   * share of a weighted-average position does not change on a partial sell —
-   * only the quantity (and so total invested) shrinks — so this only needs to
-   * reduce shares, or remove the row entirely on a full exit.
+   * Records a sell against an existing guest holding. The shares sold take
+   * their proportional share of the holding's cost with them; the buy price
+   * per share of what remains is unchanged.
    */
   const sellGuestHolding = (id: string, sharesSold: number, totalSaleProceeds: number): number | null => {
     const holding = guestHoldings.find((h) => h.id === id);
     if (!holding) return null;
 
-    const realizedGain = totalSaleProceeds - sharesSold * holding.averagePurchasePrice;
+    const costPerShare = calculateHoldingCost(holding) / holding.shares;
+    const realizedGain = totalSaleProceeds - sharesSold * costPerShare;
     const remainingShares = holding.shares - sharesSold;
+    const remainingCost = costPerShare * remainingShares;
 
     if (remainingShares <= 0) {
       setGuestHoldings((prev) => prev.filter((h) => h.id !== id));
     } else {
       setGuestHoldings((prev) =>
-        prev.map((h) => (h.id === id ? { ...h, shares: remainingShares } : h))
+        prev.map((h) => (h.id === id ? { ...h, shares: remainingShares, totalCost: remainingCost } : h))
       );
     }
 
