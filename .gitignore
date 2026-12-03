@@ -44,7 +44,7 @@ yarn-error.log*
 *.tsbuildinfo
 next-env.d.ts
 
-#md files
+# md files
 AGENTS.md
 CLAUDE.md
 DESIGN.md
