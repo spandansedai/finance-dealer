@@ -8,24 +8,24 @@
 
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
-import { LedgerRow } from '@/components/LedgerRow';
-import { CountUp } from '@/components/CountUp';
-import { FinancialInsights } from '@/components/FinancialInsights';
-import { PortfolioAllocationChart } from '@/components/PortfolioAllocationChart';
-import { CashFlowChart } from '@/components/CashFlowChart';
-import { StockHolding, Transaction } from '@/types';
+import React, {useEffect, useMemo, useState} from 'react';
+import {LedgerRow} from '@/components/LedgerRow';
+import {CountUp} from '@/components/CountUp';
+import {FinancialInsights} from '@/components/FinancialInsights';
+import {PortfolioAllocationChart} from '@/components/PortfolioAllocationChart';
+import {CashFlowChart} from '@/components/CashFlowChart';
+import {StockHolding, Transaction} from '@/types';
 import {
-  calculateSavingsSummary,
   calculatePortfolioAnalytics,
+  calculateSavingsSummary,
   calculateTotalByType,
   formatNepaliCurrency,
   formatNepaliNumber,
 } from '@/lib/calculations/finance';
-import { NEPAL_TAX_FISCAL_YEAR } from '@/lib/config/nepalTax';
-import { generateInsights } from '@/lib/insights';
-import { supabase } from '@/lib/supabase';
-import { useGuestMode } from '@/context/GuestModeContext';
+import {NEPAL_TAX_FISCAL_YEAR} from '@/lib/config/nepalTax';
+import {generateInsights} from '@/lib/insights';
+import {supabase} from '@/lib/supabase';
+import {useGuestMode} from '@/context/GuestModeContext';
 import {
   ButtonLink,
   Card,
@@ -287,7 +287,7 @@ export default function HomePage() {
           />
           <KpiTile
             tone={isSavingsDeficit ? 'loss' : 'gain'}
-            label={isSavingsDeficit ? 'Shortfall' : 'Left to invest'}
+            label={isSavingsDeficit ? 'Shortfall' : 'Net Worth'}
             valueClassName={isSavingsDeficit ? 'fig-loss' : 'fig-gain'}
             value={
               <>
@@ -361,7 +361,7 @@ export default function HomePage() {
                 note="Rent, living costs, bills and card spending."
               />
               <LedgerRow
-                label={isSavingsDeficit ? 'Shortfall' : 'Left to invest'}
+                label={isSavingsDeficit ? 'Shortfall' : 'Net Worth'}
                 amount={monthlySavings}
                 unit="Rs"
                 tone={isSavingsDeficit ? 'loss' : 'gain'}
