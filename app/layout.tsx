@@ -51,6 +51,13 @@ export const metadata: Metadata = {
   title: 'Nepali Personal Finance & NEPSE OS | FinanceDealer',
   description:
     'A personal account book for Nepal — salary, monthly expenses, savings goals, and NEPSE portfolio tracking, kept in rupees and lakhs.',
+  // iPhone "Add to Home Screen": open full-screen with a short name under the icon.
+  // The icon itself comes from app/apple-icon.png.
+  appleWebApp: {
+    capable: true,
+    title: 'FinanceDealer',
+    statusBarStyle: 'default',
+  },
 };
 
 /**
