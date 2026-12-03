@@ -51,3 +51,18 @@ DESIGN.md
 ARCHITECTURE.md
 .agents
 .junie
+
+# AI tools & editor stuff
+skills-lock.json
+.claude/
+.cursor/
+.cursorrules
+.windsurf/
+.windsurfrules
+.gemini/
+GEMINI.md
+.codex/
+.cline/
+.clinerules
+.copilot/
+supabase/.temp/
