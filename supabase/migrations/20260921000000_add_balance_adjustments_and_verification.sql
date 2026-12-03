@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS public.balance_adjustments (
 
 ALTER TABLE public.balance_adjustments ENABLE ROW LEVEL SECURITY;
 
+DROP POLICY IF EXISTS "Users can manage own balance adjustments" ON public.balance_adjustments;
 CREATE POLICY "Users can manage own balance adjustments"
   ON public.balance_adjustments FOR ALL TO authenticated
   USING ((SELECT auth.uid()) = user_id)

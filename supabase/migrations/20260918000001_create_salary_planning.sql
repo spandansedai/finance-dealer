@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS public.salary_profiles (
 
 ALTER TABLE public.salary_profiles ENABLE ROW LEVEL SECURITY;
 
+DROP POLICY IF EXISTS "Users can manage own salary profile" ON public.salary_profiles;
 CREATE POLICY "Users can manage own salary profile"
   ON public.salary_profiles
   FOR ALL
@@ -37,6 +38,7 @@ CREATE TABLE IF NOT EXISTS public.savings_goals (
 
 ALTER TABLE public.savings_goals ENABLE ROW LEVEL SECURITY;
 
+DROP POLICY IF EXISTS "Users can manage own savings goals" ON public.savings_goals;
 CREATE POLICY "Users can manage own savings goals"
   ON public.savings_goals
   FOR ALL
