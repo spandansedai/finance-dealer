@@ -234,7 +234,7 @@ export default function HomePage() {
         title="Account overview"
         description={
           <>
-            Everything on one page: what came in, what went out, what is left to invest, and
+            Everything on one page: what came in, what went out, where your net worth stands, and
             what the NEPSE holdings are worth today.
           </>
         }
