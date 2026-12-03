@@ -66,3 +66,6 @@ GEMINI.md
 .clinerules
 .copilot/
 supabase/.temp/
+
+# OCR engine files, copied from node_modules by scripts/copy-ocr-assets.mjs
+/public/ocr/
