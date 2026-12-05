@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { NEPAL_INDIVIDUAL_TAX_BRACKETS, NEPAL_TAX_FISCAL_YEAR } from '@/lib/config/nepalTax';
 import { formatNepaliCurrency, formatNepaliNumber } from '@/lib/calculations/finance';
 import { supabase } from '@/lib/supabase';
+import { getSignedInUser } from '@/lib/offline/session';
 import { LedgerRow } from '@/components/LedgerRow';
 import { SavingsGoalDraft, SalaryProfileDraft, useGuestMode } from '@/context/GuestModeContext';
 import {
@@ -70,7 +71,8 @@ export default function SalaryPage() {
   useEffect(() => {
     let mounted = true;
     const initialise = async () => {
-      const { data } = await supabase.auth.getUser();
+      // Offline-safe: the session saved on this device, confirmed by the server when reachable.
+      const data = { user: await getSignedInUser() };
       if (!mounted) return;
       const id = data.user?.id ?? null;
       setUserId(id);

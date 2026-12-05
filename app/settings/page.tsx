@@ -9,6 +9,7 @@
 
 import React, { useEffect, useState } from 'react';
 import { supabase } from '@/lib/supabase';
+import { getSignedInUser } from '@/lib/offline/session';
 import { EmailFrequency, UserEmailPreferences } from '@/types';
 import {
   Button,
@@ -49,7 +50,8 @@ export default function SettingsPage() {
     let isMounted = true;
 
     const init = async () => {
-      const { data } = await supabase.auth.getUser();
+      // Offline-safe: the session saved on this device, confirmed by the server when reachable.
+      const data = { user: await getSignedInUser() };
       if (!isMounted) return;
 
       const currentUserId = data.user?.id ?? null;
