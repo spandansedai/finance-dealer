@@ -41,6 +41,8 @@ const CATEGORY_LABELS = {
   spending: 'Spending',
   savings: 'Savings',
   portfolio: 'Portfolio',
+  networth: 'Net worth',
+  cashflow: 'Cash flow',
 };
 
 export const FinancialInsights: React.FC<FinancialInsightsProps> = ({
@@ -104,6 +106,13 @@ export const FinancialInsights: React.FC<FinancialInsightsProps> = ({
                     <span className="mt-0.5 block text-body leading-relaxed text-ink-soft">
                       {insight.message}
                     </span>
+                    {insight.details && insight.details.length > 0 && (
+                      <ul className="mt-1.5 list-disc space-y-0.5 pl-5 text-body leading-relaxed text-ink-soft">
+                        {insight.details.map((line) => (
+                          <li key={line}>{line}</li>
+                        ))}
+                      </ul>
+                    )}
                   </span>
                 </div>
                 {insight.metricTag && (

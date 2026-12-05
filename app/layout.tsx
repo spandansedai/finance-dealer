@@ -11,6 +11,7 @@ import './globals.css';
 import { Navbar } from '@/components/Navbar';
 import { Footer } from '@/components/Footer';
 import { GuestModeProvider } from '@/context/GuestModeContext';
+import { OfflineSupport } from '@/components/OfflineSupport';
 
 /**
  * Geist Sans — headings, mastheads, and body prose. See DESIGN.md §2.
@@ -78,6 +79,7 @@ export default function RootLayout({
     >
       <body className="min-h-screen flex flex-col overflow-x-hidden">
         <GuestModeProvider>
+          <OfflineSupport />
           <Navbar />
           <div className="flex-1 w-full max-w-full overflow-x-hidden">{children}</div>
           <Footer />

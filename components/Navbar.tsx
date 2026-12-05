@@ -11,6 +11,8 @@ import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import { supabase } from '@/lib/supabase';
+import { getSignedInUser } from '@/lib/offline/session';
+import { clearSnapshots } from '@/lib/offline/store';
 import { Logomark } from '@/components/Logomark';
 import { Button, ButtonLink } from '@/components/ui';
 
@@ -33,7 +35,8 @@ export const Navbar = () => {
 
   // Subscribe to Supabase auth state changes to dynamically update navbar email / auth buttons
   useEffect(() => {
-    supabase.auth.getUser().then(({ data }) => setUserEmail(data.user?.email ?? null));
+    // Offline-safe: shows the signed-in user even without internet.
+    getSignedInUser().then((user) => setUserEmail(user?.email ?? null));
 
     const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
       setUserEmail(session?.user?.email ?? null);
@@ -46,6 +49,8 @@ export const Navbar = () => {
    * Signs the current user out of Supabase and redirects to the login screen.
    */
   const handleSignOut = async () => {
+    // The book saved on this device for offline use goes with the session.
+    clearSnapshots();
     await supabase.auth.signOut();
     router.push('/login');
     router.refresh();

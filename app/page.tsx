@@ -8,24 +8,27 @@
 
 'use client';
 
-import React, {useEffect, useMemo, useState} from 'react';
-import {LedgerRow} from '@/components/LedgerRow';
-import {CountUp} from '@/components/CountUp';
-import {FinancialInsights} from '@/components/FinancialInsights';
-import {PortfolioAllocationChart} from '@/components/PortfolioAllocationChart';
-import {CashFlowChart} from '@/components/CashFlowChart';
-import {StockHolding, Transaction} from '@/types';
+import React, { useEffect, useMemo, useState } from 'react';
+import { LedgerRow } from '@/components/LedgerRow';
+import { CountUp } from '@/components/CountUp';
+import { FinancialInsights } from '@/components/FinancialInsights';
+import { PortfolioAllocationChart } from '@/components/PortfolioAllocationChart';
+import { CashFlowChart } from '@/components/CashFlowChart';
+import { Account, AccountTransfer, BalanceAdjustment, StockHolding, Transaction } from '@/types';
 import {
-  calculatePortfolioAnalytics,
+  calculateAccountBalances,
   calculateSavingsSummary,
+  calculatePortfolioAnalytics,
   calculateTotalByType,
   formatNepaliCurrency,
   formatNepaliNumber,
 } from '@/lib/calculations/finance';
-import {NEPAL_TAX_FISCAL_YEAR} from '@/lib/config/nepalTax';
-import {generateInsights} from '@/lib/insights';
-import {supabase} from '@/lib/supabase';
-import {useGuestMode} from '@/context/GuestModeContext';
+import { NEPAL_TAX_FISCAL_YEAR } from '@/lib/config/nepalTax';
+import { generateInsights } from '@/lib/insights';
+import { supabase } from '@/lib/supabase';
+import { getSignedInUser } from '@/lib/offline/session';
+import { loadSnapshot } from '@/lib/offline/store';
+import { useGuestMode } from '@/context/GuestModeContext';
 import {
   ButtonLink,
   Card,
@@ -67,6 +70,69 @@ const rowToHolding = (row: any): StockHolding => ({
 
 const NO_TRANSACTIONS: Transaction[] = [];
 const NO_HOLDINGS: StockHolding[] = [];
+const NO_ACCOUNTS: Account[] = [];
+const NO_TRANSFERS: AccountTransfer[] = [];
+const NO_ADJUSTMENTS: BalanceAdjustment[] = [];
+
+interface Book {
+  transactions: Transaction[];
+  holdings: StockHolding[];
+  accounts: Account[];
+  transfers: AccountTransfer[];
+  adjustments: BalanceAdjustment[];
+}
+
+/**
+ * Everything the overview needs. Offline, the income/expense side comes from the
+ * copy kept on this device (see lib/offline); holdings need the internet.
+ */
+async function fetchBook(userId: string): Promise<Book> {
+  const [txRes, holdingsRes, accountsRes, transfersRes, adjustmentsRes] = await Promise.all([
+    supabase.from('transactions').select('id, type, amount, category, description, date, account_id, original_amount'),
+    supabase.from('holdings').select('*'),
+    supabase.from('accounts').select('id, name, type').order('created_at'),
+    supabase.from('transfers').select('id, from_account_id, to_account_id, amount, date, note, verified'),
+    supabase.from('balance_adjustments').select('id, account_id, amount, date, note, verified'),
+  ]);
+  const holdings = (holdingsRes.data ?? []).map(rowToHolding);
+  if (txRes.error || accountsRes.error) {
+    const snap = loadSnapshot(userId);
+    if (snap) return { holdings, transactions: snap.transactions, accounts: snap.accounts, transfers: snap.transfers, adjustments: snap.adjustments };
+  }
+  return {
+    holdings,
+    transactions: (txRes.data ?? []).map((row: any) => ({
+      id: row.id,
+      type: row.type,
+      amount: Number(row.amount),
+      category: row.category,
+      description: row.description,
+      date: row.date,
+      accountId: row.account_id ?? null,
+      originalAmount: row.original_amount != null ? Number(row.original_amount) : null,
+    })),
+    accounts: (accountsRes.data ?? []) as Account[],
+    transfers: (transfersRes.data ?? []).map((row: any) => ({
+      id: row.id,
+      fromAccountId: row.from_account_id,
+      toAccountId: row.to_account_id,
+      amount: Number(row.amount),
+      date: row.date,
+      note: row.note ?? '',
+      verified: Boolean(row.verified),
+    })),
+    adjustments: (adjustmentsRes.data ?? []).map((row: any) => ({
+      id: row.id,
+      accountId: row.account_id,
+      amount: Number(row.amount),
+      date: row.date,
+      note: row.note ?? '',
+      verified: Boolean(row.verified),
+    })),
+  };
+}
+
+const EMPTY_BOOK: Book = { transactions: [], holdings: [], accounts: [], transfers: [], adjustments: [] };
 
 /**
  * The primary Dashboard page component.
@@ -74,103 +140,36 @@ const NO_HOLDINGS: StockHolding[] = [];
  * and passes data to calculation engines for visualization.
  */
 export default function HomePage() {
-  const { guestTransactions, guestHoldings } = useGuestMode();
+  const { guestTransactions, guestHoldings, guestAccounts, guestTransfers, guestAdjustments } = useGuestMode();
   const [userId, setUserId] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
-  const [dbTransactions, setDbTransactions] = useState<Transaction[]>([]);
-  const [dbHoldings, setDbHoldings] = useState<StockHolding[]>([]);
+  const [book, setBook] = useState<Book>(EMPTY_BOOK);
 
   // Orchestrate data loading and auth state listening
   useEffect(() => {
     let isMounted = true;
 
-    /**
-     * Loads user-specific data from Supabase if authenticated.
-     */
     const loadUserData = async () => {
       setLoading(true);
-      const { data } = await supabase.auth.getUser();
-
+      // Offline-safe: the session saved on this device, confirmed by the server when reachable.
+      const user = await getSignedInUser();
       if (!isMounted) return;
-
-      const currentUserId = data.user?.id ?? null;
+      const currentUserId = user?.id ?? null;
       setUserId(currentUserId);
-
-      // Fetch from Supabase if we have a valid session
-      if (currentUserId) {
-        const [txRes, holdingsRes] = await Promise.all([
-          supabase
-            .from('transactions')
-            .select('id, type, amount, category, description, date'),
-          supabase
-            .from('holdings')
-            .select('*'),
-        ]);
-
-        if (isMounted) {
-          if (txRes.data) {
-            setDbTransactions(
-              txRes.data.map((row: any) => ({
-                id: row.id,
-                type: row.type,
-                amount: Number(row.amount),
-                category: row.category,
-                description: row.description,
-                date: row.date,
-              }))
-            );
-          }
-          if (holdingsRes.data) {
-            setDbHoldings(holdingsRes.data.map(rowToHolding));
-          }
-        }
-      } else {
-        // Clear DB state if user signs out
-        setDbTransactions([]);
-        setDbHoldings([]);
-      }
-
-      if (isMounted) {
-        setLoading(false);
-      }
+      const next = currentUserId ? await fetchBook(currentUserId) : EMPTY_BOOK;
+      if (!isMounted) return;
+      setBook(next);
+      setLoading(false);
     };
 
     loadUserData();
 
-    // Listen for sign-in/sign-out events to re-fetch or clear data
+    // Re-read on sign-in, clear on sign-out.
     const { data: listener } = supabase.auth.onAuthStateChange(async (_event, session) => {
       const currentUserId = session?.user?.id ?? null;
       setUserId(currentUserId);
-
-      if (currentUserId) {
-        const [txRes, holdingsRes] = await Promise.all([
-          supabase
-            .from('transactions')
-            .select('id, type, amount, category, description, date'),
-          supabase
-            .from('holdings')
-            .select('*'),
-        ]);
-
-        if (txRes.data) {
-          setDbTransactions(
-            txRes.data.map((row: any) => ({
-              id: row.id,
-              type: row.type,
-              amount: Number(row.amount),
-              category: row.category,
-              description: row.description,
-              date: row.date,
-            }))
-          );
-        }
-        if (holdingsRes.data) {
-          setDbHoldings(holdingsRes.data.map(rowToHolding));
-        }
-      } else {
-        setDbTransactions([]);
-        setDbHoldings([]);
-      }
+      const next = currentUserId ? await fetchBook(currentUserId) : EMPTY_BOOK;
+      if (isMounted) setBook(next);
     });
 
     return () => {
@@ -182,8 +181,11 @@ export default function HomePage() {
   // When authenticated, use Supabase data. Guest (sample) data is used only once the
   // auth check has finished with no user, so a signed-in user never sees it flash.
   const isGuest = !loading && !userId;
-  const activeTransactions = userId ? dbTransactions : isGuest ? guestTransactions : NO_TRANSACTIONS;
-  const activeHoldings = userId ? dbHoldings : isGuest ? guestHoldings : NO_HOLDINGS;
+  const activeTransactions = userId ? book.transactions : isGuest ? guestTransactions : NO_TRANSACTIONS;
+  const activeHoldings = userId ? book.holdings : isGuest ? guestHoldings : NO_HOLDINGS;
+  const activeAccounts = userId ? book.accounts : isGuest ? guestAccounts : NO_ACCOUNTS;
+  const activeTransfers = userId ? book.transfers : isGuest ? guestTransfers : NO_TRANSFERS;
+  const activeAdjustments = userId ? book.adjustments : isGuest ? guestAdjustments : NO_ADJUSTMENTS;
 
   const totalIncome = calculateTotalByType(activeTransactions, 'income');
   const totalExpenses = calculateTotalByType(activeTransactions, 'expense');
@@ -213,9 +215,15 @@ export default function HomePage() {
   const isPortfolioProfit = totalProfitLoss > 0;
   const isPortfolioLoss = totalProfitLoss < 0;
 
-  // Combined Financial Position
-  const totalCombinedAssets = totalCurrentValue + Math.max(0, annualSavings);
-  const hasAnyData = activeTransactions.length > 0 || activeHoldings.length > 0;
+  // Net worth = every account's live balance + shares at today's market value.
+  // It does not depend on income, expenses or the savings rate.
+  const accountBalances = useMemo(
+    () => calculateAccountBalances(activeAccounts, activeTransactions, activeTransfers, activeAdjustments),
+    [activeAccounts, activeTransactions, activeTransfers, activeAdjustments],
+  );
+  const totalMoney = activeAccounts.reduce((sum, a) => sum + (accountBalances[a.id] ?? 0), 0);
+  const netWorth = totalMoney + totalCurrentValue;
+  const hasAnyData = activeTransactions.length > 0 || activeHoldings.length > 0 || activeAccounts.length > 0;
 
   // Rule-based factual financial observations
   const insights = useMemo(() => {
@@ -224,8 +232,10 @@ export default function HomePage() {
       savingsSummary,
       portfolioSummary,
       holdings: activeHoldings,
+      accounts: activeAccounts,
+      accountBalances,
     });
-  }, [activeTransactions, savingsSummary, portfolioSummary, activeHoldings]);
+  }, [activeTransactions, savingsSummary, portfolioSummary, activeHoldings, activeAccounts, accountBalances]);
 
   return (
     <PageShell>
@@ -276,18 +286,18 @@ export default function HomePage() {
       ) : (
         <KpiGrid as="section" aria-label="Headline figures">
           <KpiTile
-            label="Combined position"
+            label="Net worth"
             value={
               <>
                 <span className="unit">Rs</span>
-                <CountUp value={totalCombinedAssets} format={(n) => formatNepaliNumber(n, 0)} />
+                <CountUp value={netWorth} format={(n) => `${n < 0 ? '\u2212' : ''}${formatNepaliNumber(Math.abs(n), 0)}`} />
               </>
             }
-            footer="Holdings at market plus a year of savings."
+            footer={`Money ${formatNepaliCurrency(totalMoney)} + shares ${formatNepaliCurrency(totalCurrentValue)}.`}
           />
           <KpiTile
             tone={isSavingsDeficit ? 'loss' : 'gain'}
-            label={isSavingsDeficit ? 'Shortfall' : 'Net Worth'}
+            label="Money for use"
             valueClassName={isSavingsDeficit ? 'fig-loss' : 'fig-gain'}
             value={
               <>
@@ -298,7 +308,11 @@ export default function HomePage() {
                 />
               </>
             }
-            footer="Income less expenses on the book."
+            footer={
+              monthlyIncome > 0
+                ? `Income less expenses: ${savingsRate.toFixed(1)}% savings rate.`
+                : 'Income less expenses on the book.'
+            }
           />
           <KpiTile
             tone={isPortfolioLoss ? 'loss' : 'gain'}
@@ -332,6 +346,47 @@ export default function HomePage() {
         </KpiGrid>
       )}
 
+      {/* Net worth: every account's money plus shares at market value. */}
+      {!loading && (activeAccounts.length > 0 || activeHoldings.length > 0) && (
+        <Card as="section" aria-labelledby="networth-title">
+          <CardHeader>
+            <CardTitle id="networth-title">Net worth</CardTitle>
+            <CardSubtitle as="span">
+              Money in {activeAccounts.length} {activeAccounts.length === 1 ? 'account' : 'accounts'} plus shares at today&rsquo;s
+              prices
+            </CardSubtitle>
+          </CardHeader>
+          <CardBody>
+            <div className="ledger">
+              {activeAccounts.map((account) => (
+                <LedgerRow
+                  key={account.id}
+                  label={account.name}
+                  amount={accountBalances[account.id] ?? 0}
+                  unit="Rs"
+                  tone={(accountBalances[account.id] ?? 0) < 0 ? 'loss' : 'mute'}
+                />
+              ))}
+              <LedgerRow label="Total money" amount={totalMoney} unit="Rs" total note="Everything in your bank, wallet, card and cash accounts." />
+              <LedgerRow
+                label="Invested (market value)"
+                amount={totalCurrentValue}
+                unit="Rs"
+                tone={isPortfolioLoss ? 'loss' : isPortfolioProfit ? 'gain' : 'mute'}
+                note={
+                  totalInvested > 0
+                    ? `Cost ${formatNepaliCurrency(totalInvested)}, ${isPortfolioLoss ? 'down' : 'up'} ${formatNepaliCurrency(
+                        Math.abs(totalProfitLoss),
+                      )} (${totalProfitLossPercentage >= 0 ? '+' : '\u2212'}${Math.abs(totalProfitLossPercentage).toFixed(2)}%). Moves with share prices.`
+                    : 'No shares held.'
+                }
+              />
+              <LedgerRow label="Net worth" amount={netWorth} unit="Rs" total large tone={netWorth < 0 ? 'loss' : undefined} />
+            </div>
+          </CardBody>
+        </Card>
+      )}
+
       {/* Double-entry spread: cash flow on the left page, equity on the right. */}
       <Card as="section" className="grid grid-cols-1 overflow-hidden lg:grid-cols-2">
         <div className="border-b border-rule lg:border-b-0 lg:border-r">
@@ -361,7 +416,7 @@ export default function HomePage() {
                 note="Rent, living costs, bills and card spending."
               />
               <LedgerRow
-                label={isSavingsDeficit ? 'Shortfall' : 'Net Worth'}
+                label={isSavingsDeficit ? 'Money for use (short)' : 'Money for use'}
                 amount={monthlySavings}
                 unit="Rs"
                 tone={isSavingsDeficit ? 'loss' : 'gain'}
@@ -446,8 +501,8 @@ export default function HomePage() {
                 </span>{' '}
                 a month, or{' '}
                 <span className="fig fig-sm">{formatNepaliCurrency(annualSavings)}</span> over a
-                year, available to put into NEPSE. Combined position today:{' '}
-                <span className="fig fig-sm">{formatNepaliCurrency(totalCombinedAssets)}</span>.
+                year, available to put into NEPSE. Net worth today:{' '}
+                <span className="fig fig-sm">{formatNepaliCurrency(netWorth)}</span>.
               </>
             ) : hasAnyData ? (
               <>
