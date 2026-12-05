@@ -7,7 +7,7 @@
 
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Account,
   AccountTransfer,
@@ -24,6 +24,20 @@ import {
   formatNepaliNumber,
 } from '@/lib/calculations/finance';
 import { supabase } from '@/lib/supabase';
+import { getSignedInUser } from '@/lib/offline/session';
+import { isNetworkError } from '@/lib/offline/network';
+import {
+  enqueue,
+  loadSnapshot,
+  onOutboxChange,
+  newRowId,
+  readOutbox,
+  removeFromOutbox,
+  saveSnapshot,
+  type OutboxItem,
+  type OutboxTable,
+} from '@/lib/offline/store';
+import { flushOutbox } from '@/lib/offline/sync';
 import { useGuestMode } from '@/context/GuestModeContext';
 import { AccountsManager } from '@/components/AccountsManager';
 import { LedgerRow } from '@/components/LedgerRow';
@@ -225,6 +239,12 @@ export default function ExpensesPage() {
   const [authChecked, setAuthChecked] = useState(false);
   const [loadingTransactions, setLoadingTransactions] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  // Offline: when the book shown is the copy saved on this device, and entries
+  // added offline that are waiting to be sent (see lib/offline).
+  const [deviceCopyAt, setDeviceCopyAt] = useState<string | null>(null);
+  const deviceCopyRef = useRef<string | null>(null);
+  const [outbox, setOutbox] = useState<OutboxItem[]>([]);
+  const [syncMessage, setSyncMessage] = useState<string | null>(null);
 
   // Form State for new transaction entries
   const [type, setType] = useState<TransactionType>('expense');
@@ -259,10 +279,28 @@ export default function ExpensesPage() {
   // Guest (sample) data only once the auth check has finished with no user, so a
   // signed-in user never sees it flash before their own records load.
   const isGuest = authChecked && !userId;
+  // Entries saved on this device and not yet in Supabase, shown and counted like the rest.
+  const pending = useMemo(() => {
+    const transactions: Transaction[] = [];
+    const transfers: AccountTransfer[] = [];
+    const adjustments: BalanceAdjustment[] = [];
+    for (const item of outbox) {
+      if (item.table === 'transactions') transactions.push(rowToTransaction(item.row as unknown as TransactionRow));
+      else if (item.table === 'transfers') transfers.push(rowToTransfer(item.row as unknown as TransferRow));
+      else adjustments.push(rowToAdjustment(item.row as unknown as AdjustmentRow));
+    }
+    return { transactions, transfers, adjustments, ids: new Set(outbox.map((item) => item.id)) };
+  }, [outbox]);
+  const withPending = <T extends { id: string; date: string }>(saved: T[], waiting: T[]): T[] => {
+    if (waiting.length === 0) return saved;
+    const have = new Set(saved.map((x) => x.id));
+    return [...waiting.filter((x) => !have.has(x.id)), ...saved].sort((a, b) => b.date.localeCompare(a.date));
+  };
+
   const activeAccounts = userId ? dbAccounts : isGuest ? guestAccounts : NO_ACCOUNTS;
-  const activeTransactions = userId ? dbTransactions : isGuest ? guestTransactions : NO_TRANSACTIONS;
-  const activeTransfers = userId ? dbTransfers : isGuest ? guestTransfers : NO_TRANSFERS;
-  const activeAdjustments = userId ? dbAdjustments : isGuest ? guestAdjustments : NO_ADJUSTMENTS;
+  const activeTransactions = userId ? withPending(dbTransactions, pending.transactions) : isGuest ? guestTransactions : NO_TRANSACTIONS;
+  const activeTransfers = userId ? withPending(dbTransfers, pending.transfers) : isGuest ? guestTransfers : NO_TRANSFERS;
+  const activeAdjustments = userId ? withPending(dbAdjustments, pending.adjustments) : isGuest ? guestAdjustments : NO_ADJUSTMENTS;
 
   const selectedAccount = activeAccounts.find((account) => account.id === accountId);
   // Dollar Card FX applies the same way whether the entry is income (e.g. a USD
@@ -283,13 +321,15 @@ export default function ExpensesPage() {
       .order('date', { ascending: false });
 
     if (error) {
-      setLoadError('Could not load your transactions. Please try refreshing the page.');
       setLoadingTransactions(false);
-      return;
+      if (isNetworkError(error)) return 'offline' as const;
+      setLoadError('Could not load your transactions. Please try refreshing the page.');
+      return 'error' as const;
     }
 
     setDbTransactions((data ?? []).map(rowToTransaction));
     setLoadingTransactions(false);
+    return 'ok' as const;
   };
 
   /**
@@ -302,14 +342,55 @@ export default function ExpensesPage() {
       supabase.from('balance_adjustments').select('id, account_id, amount, date, note, verified, created_at').order('date', { ascending: false }),
     ]);
 
-    if (accountsResult.error || transfersResult.error || adjustmentsResult.error) {
+    const failure = accountsResult.error || transfersResult.error || adjustmentsResult.error;
+    if (failure) {
+      if (isNetworkError(failure)) return 'offline' as const;
       setAccountError('Could not load accounts, transfers, or balance adjustments. Please refresh.');
-      return;
+      return 'error' as const;
     }
 
     setDbAccounts((accountsResult.data ?? []) as Account[]);
     setDbTransfers((transfersResult.data ?? []).map(rowToTransfer));
     setDbAdjustments((adjustmentsResult.data ?? []).map(rowToAdjustment));
+    return 'ok' as const;
+  };
+
+  /**
+   * Loads the whole book from Supabase, or, when the internet is down, the
+   * copy last saved on this device.
+   */
+  const loadBook = async (uid: string) => {
+    // No connection at all: use the device copy straight away. Otherwise give
+    // Supabase 10 s (its client retries failed reads with growing waits, which
+    // on Wi-Fi without internet would leave the page loading for a long time).
+    const loads: ['ok' | 'offline' | 'error', 'ok' | 'offline' | 'error'] =
+      typeof navigator !== 'undefined' && navigator.onLine === false
+        ? ['offline', 'offline']
+        : await Promise.race([
+            Promise.all([loadTransactions(), loadAccountData()]),
+            new Promise<['offline', 'offline']>((resolve) => setTimeout(() => resolve(['offline', 'offline']), 10_000)),
+          ]);
+    const [transactionsLoad, accountsLoad] = loads;
+    if (transactionsLoad === 'offline' || accountsLoad === 'offline') {
+      setLoadingTransactions(false);
+      const snap = loadSnapshot(uid);
+      if (snap) {
+        setDbTransactions(snap.transactions);
+        setDbAccounts(snap.accounts);
+        setDbTransfers(snap.transfers);
+        setDbAdjustments(snap.adjustments);
+        setDeviceCopyAt(snap.savedAt);
+        deviceCopyRef.current = snap.savedAt;
+        setLoadError(null);
+        setAccountError(null);
+      } else {
+        setLoadError("You're offline, and this device has no saved copy of your book yet. Open this page once with internet, then it works offline.");
+      }
+      return false;
+    }
+    setDeviceCopyAt(null);
+    deviceCopyRef.current = null;
+    return true;
   };
 
   // Auth & Lifecycle
@@ -317,7 +398,8 @@ export default function ExpensesPage() {
     let isMounted = true;
 
     const init = async () => {
-      const { data } = await supabase.auth.getUser();
+      // Offline-safe: the session saved on this device, confirmed by the server when reachable.
+      const data = { user: await getSignedInUser() };
       if (!isMounted) return;
 
       const currentUserId = data.user?.id ?? null;
@@ -325,7 +407,7 @@ export default function ExpensesPage() {
       setAuthChecked(true);
 
       if (currentUserId) {
-        await Promise.all([loadTransactions(), loadAccountData()]);
+        await loadBook(currentUserId);
       }
     };
 
@@ -335,7 +417,7 @@ export default function ExpensesPage() {
       const currentUserId = session?.user?.id ?? null;
       setUserId(currentUserId);
       if (currentUserId) {
-        await Promise.all([loadTransactions(), loadAccountData()]);
+        await loadBook(currentUserId);
       } else {
         setDbTransactions([]);
         setDbAccounts([]);
@@ -349,6 +431,74 @@ export default function ExpensesPage() {
       listener.subscription.unsubscribe();
     };
   }, []);
+
+  // Keep a copy of the book on this device so the page opens offline.
+  useEffect(() => {
+    if (!userId || deviceCopyAt || loadingTransactions) return;
+    if (dbTransactions.length === 0 && dbAccounts.length === 0) return;
+    saveSnapshot(userId, { transactions: dbTransactions, accounts: dbAccounts, transfers: dbTransfers, adjustments: dbAdjustments });
+  }, [userId, deviceCopyAt, loadingTransactions, dbTransactions, dbAccounts, dbTransfers, dbAdjustments]);
+
+  // Send entries saved offline once the internet is back: on open, on reconnect,
+  // when the app comes to the front (iPhone has no background sync), and every 30 s.
+  useEffect(() => {
+    if (!userId) {
+      setOutbox([]);
+      return;
+    }
+    const refresh = () => setOutbox(readOutbox(userId));
+    refresh();
+    const stop = onOutboxChange(refresh);
+    const sync = async () => {
+      if (!navigator.onLine) return;
+      if (readOutbox(userId).some((item) => !item.error)) {
+        const result = await flushOutbox(userId);
+        if (result.sent > 0) {
+          setSyncMessage(
+            `${result.sent} ${result.sent === 1 ? 'entry' : 'entries'} saved on this device ${result.sent === 1 ? 'was' : 'were'} added to your account.`,
+          );
+          await loadBook(userId);
+          return;
+        }
+      }
+      // Back online after showing the device copy: load the real book.
+      if (deviceCopyRef.current) await loadBook(userId);
+    };
+    sync();
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') sync();
+    };
+    window.addEventListener('online', sync);
+    document.addEventListener('visibilitychange', onVisible);
+    const timer = window.setInterval(sync, 30_000);
+    return () => {
+      stop();
+      window.removeEventListener('online', sync);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.clearInterval(timer);
+    };
+    // loadBook only calls state setters and Supabase; re-subscribing per render is not wanted.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [userId]);
+
+  /**
+   * Saves a new row to Supabase, or keeps it on this device when the internet is
+   * down (it is sent later with the same id, so it can never be added twice).
+   */
+  const insertOrQueue = async <R,>(
+    table: OutboxTable,
+    row: OutboxItem['row'],
+    columns: string,
+  ): Promise<{ status: 'saved'; data: R } | { status: 'queued' } | { status: 'failed' }> => {
+    if (navigator.onLine) {
+      const { data, error } = await supabase.from(table).insert(row).select(columns).single();
+      if (!error && data) return { status: 'saved', data: data as R };
+      if (!isNetworkError(error)) return { status: 'failed' };
+    }
+    if (!enqueue(row.user_id, table, row)) return { status: 'failed' };
+    setSyncMessage("Saved on this device. It will be added to your account when you're back online.");
+    return { status: 'queued' };
+  };
 
   useEffect(() => {
     if (!isDollarCardTx) return;
@@ -433,9 +583,10 @@ export default function ExpensesPage() {
 
     if (userId) {
       setSubmitting(true);
-      const { data: inserted, error } = await supabase
-        .from('transactions')
-        .insert({
+      const saved = await insertOrQueue<TransactionRow>(
+        'transactions',
+        {
+          id: newRowId(),
           user_id: userId,
           type,
           amount: parsedAmount,
@@ -449,18 +600,18 @@ export default function ExpensesPage() {
           exchange_rate_date: exchangeRateDate,
           exchange_rate_status: exchangeRateStatus,
           verified: false,
-        })
-        .select('id, type, amount, category, description, date, account_id, original_amount, original_currency, exchange_rate, exchange_rate_date, exchange_rate_status, verified')
-        .single();
+        },
+        'id, type, amount, category, description, date, account_id, original_amount, original_currency, exchange_rate, exchange_rate_date, exchange_rate_status, verified',
+      );
 
       setSubmitting(false);
 
-      if (error || !inserted) {
+      if (saved.status === 'failed') {
         setFormError('Could not save the transaction. Please try again.');
         return;
       }
 
-      setDbTransactions((prev) => [rowToTransaction(inserted), ...prev]);
+      if (saved.status === 'saved') setDbTransactions((prev) => [rowToTransaction(saved.data), ...prev]);
     } else {
       addGuestTransaction({
         type,
@@ -634,6 +785,11 @@ export default function ExpensesPage() {
    * Delete transaction handler (strictly for unverified transactions; verified transactions must be unlocked first)
    */
   const executeDeleteTransaction = async (id: string) => {
+    // Not sent yet: just take it off this device.
+    if (userId && pending.ids.has(id)) {
+      removeFromOutbox(userId, [id]);
+      return;
+    }
     const target = activeTransactions.find((tx) => tx.id === id);
     if (target?.verified) {
       setAccountError('This transaction is verified and locked against deletion. Unlock it first to delete.');
@@ -797,26 +953,31 @@ export default function ExpensesPage() {
       return true;
     }
 
-    const { data: inserted, error } = await supabase
-      .from('balance_adjustments')
-      .insert({
+    const saved = await insertOrQueue<AdjustmentRow>(
+      'balance_adjustments',
+      {
+        id: newRowId(),
         user_id: userId,
         account_id: targetAccId,
         amount: deltaAmount,
         date: adjDate,
         note: adjNote,
         verified: false,
-      })
-      .select('id, account_id, amount, date, note, verified, created_at')
-      .single();
+      },
+      'id, account_id, amount, date, note, verified, created_at',
+    );
 
-    if (error || !inserted) {
+    if (saved.status === 'failed') {
       setAccountError('Could not save balance adjustment. Please try again.');
       return false;
     }
 
-    setDbAdjustments((prev) => [rowToAdjustment(inserted), ...prev]);
-    setAccountMessage('Balance adjustment recorded. Account balance has been updated.');
+    if (saved.status === 'saved') setDbAdjustments((prev) => [rowToAdjustment(saved.data), ...prev]);
+    setAccountMessage(
+      saved.status === 'queued'
+        ? "Balance adjustment saved on this device. It will be added when you're back online."
+        : 'Balance adjustment recorded. Account balance has been updated.',
+    );
     return true;
   };
 
@@ -835,6 +996,11 @@ export default function ExpensesPage() {
   };
 
   const handleDeleteAdjustment = async (id: string) => {
+    // Not sent yet: just take it off this device.
+    if (userId && pending.ids.has(id)) {
+      removeFromOutbox(userId, [id]);
+      return;
+    }
     const target = activeAdjustments.find((a) => a.id === id);
     if (target?.verified) {
       setAccountError('This balance adjustment is verified and locked against deletion. Unlock it first to delete.');
@@ -871,6 +1037,11 @@ export default function ExpensesPage() {
   };
 
   const handleDeleteTransfer = async (id: string) => {
+    // Not sent yet: just take it off this device.
+    if (userId && pending.ids.has(id)) {
+      removeFromOutbox(userId, [id]);
+      return;
+    }
     const target = activeTransfers.find((t) => t.id === id);
     if (target?.verified) {
       setAccountError('This transfer is verified and locked against deletion. Unlock it first to delete.');
@@ -1015,9 +1186,10 @@ export default function ExpensesPage() {
       setAccountMessage('Transfer recorded. It affects account balances only.');
       return true;
     }
-    const { data: inserted, error } = await supabase
-      .from('transfers')
-      .insert({
+    const saved = await insertOrQueue<TransferRow>(
+      'transfers',
+      {
+        id: newRowId(),
         user_id: userId,
         from_account_id: fromId,
         to_account_id: toId,
@@ -1025,16 +1197,20 @@ export default function ExpensesPage() {
         date: transferDt,
         note: transferNt,
         verified: false,
-      })
-      .select('id, from_account_id, to_account_id, amount, date, note, verified')
-      .single();
+      },
+      'id, from_account_id, to_account_id, amount, date, note, verified',
+    );
 
-    if (error || !inserted) {
+    if (saved.status === 'failed') {
       setAccountError('Could not record the transfer. Please try again.');
       return false;
     }
-    setDbTransfers((previous) => [rowToTransfer(inserted), ...previous]);
-    setAccountMessage('Transfer recorded. It affects account balances only.');
+    if (saved.status === 'saved') setDbTransfers((previous) => [rowToTransfer(saved.data), ...previous]);
+    setAccountMessage(
+      saved.status === 'queued'
+        ? "Transfer saved on this device. It will be added when you're back online."
+        : 'Transfer recorded. It affects account balances only.',
+    );
     return true;
   };
 
@@ -1154,6 +1330,46 @@ export default function ExpensesPage() {
       />
 
       {loadError && <Notice tone="loss">{loadError}</Notice>}
+      {deviceCopyAt && (
+        <Notice tone="warn">
+          You&apos;re offline. Showing your book as saved on this device on{' '}
+          {new Date(deviceCopyAt).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' })}. New entries are kept on this
+          device and added when you&apos;re back online; editing and deleting saved entries need internet.
+        </Notice>
+      )}
+      {outbox.some((item) => !item.error) && (
+        <Notice>
+          {outbox.filter((item) => !item.error).length}{' '}
+          {outbox.filter((item) => !item.error).length === 1 ? 'entry is' : 'entries are'} saved on this device, waiting for internet.
+          They are added automatically when you&apos;re back online with this page open.
+        </Notice>
+      )}
+      {outbox.some((item) => item.error) && (
+        <Notice tone="loss">
+          Some entries saved on this device could not be added to your account:
+          <ul className="mt-1 list-disc pl-5">
+            {outbox
+              .filter((item) => item.error)
+              .map((item) => (
+                <li key={item.id}>
+                  {String(item.row.date ?? '')} · {String(item.row.description ?? item.row.note ?? item.table)} · Rs{' '}
+                  {String(item.row.amount ?? '')}: {item.error}{' '}
+                  <Button variant="link" size="sm" type="button" onClick={() => userId && removeFromOutbox(userId, [item.id])}>
+                    Discard
+                  </Button>
+                </li>
+              ))}
+          </ul>
+        </Notice>
+      )}
+      {syncMessage && !loadError && (
+        <Notice tone="gain" role="status">
+          {syncMessage}{' '}
+          <Button variant="link" size="sm" type="button" onClick={() => setSyncMessage(null)}>
+            Dismiss
+          </Button>
+        </Notice>
+      )}
       {accountError && <Notice tone="loss">{accountError}</Notice>}
       {accountMessage && (
         <Notice tone="gain">
@@ -1572,7 +1788,11 @@ export default function ExpensesPage() {
 
                         {/* Verification Status */}
                         <td className="text-center whitespace-nowrap">
-                          {isVerified ? (
+                          {pending.ids.has(item.id) ? (
+                            <Tag tone="warn" title="Saved on this device; added to your account when you're back online">
+                              Waiting to sync
+                            </Tag>
+                          ) : isVerified ? (
                             <Tag tone="gain" title="Verified against statement, locked against accidental changes">
                               Verified
                             </Tag>
@@ -1586,6 +1806,13 @@ export default function ExpensesPage() {
                         {/* Actions */}
                         <td className="text-center whitespace-nowrap">
                           <div className="flex items-center justify-center gap-2.5">
+                            {pending.ids.has(item.id) ? (
+                              // Not in Supabase yet: it can only be taken off this device.
+                              <Button variant="link" tone="danger" size="sm" type="button" onClick={() => executeDeleteTransaction(item.id)}>
+                                Remove
+                              </Button>
+                            ) : (
+                            <>
                             <Button variant="link" size="sm" type="button" onClick={() => openEditModal(item)}>
                               {isVerified ? 'View' : 'Edit'}
                             </Button>
@@ -1624,6 +1851,8 @@ export default function ExpensesPage() {
                               >
                                 Delete
                               </Button>
+                            )}
+                            </>
                             )}
                           </div>
                         </td>

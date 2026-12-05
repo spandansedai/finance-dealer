@@ -321,7 +321,7 @@ export type InsightType = 'positive' | 'warning' | 'neutral' | 'info';
 /**
  * Domain area classification for financial observations.
  */
-export type InsightCategory = 'spending' | 'savings' | 'portfolio';
+export type InsightCategory = 'spending' | 'savings' | 'portfolio' | 'networth' | 'cashflow';
 
 /**
  * Rule-based factual financial observation generated from user's data.
@@ -339,4 +339,6 @@ export interface FinancialInsight {
   message: string;
   /** Optional metric badge or value tag */
   metricTag?: string;
+  /** Optional supporting lines (top items, month-by-month figures...) shown under the message. */
+  details?: string[];
 }

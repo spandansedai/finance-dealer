@@ -2,7 +2,7 @@
 
 import React, { useEffect, useMemo, useState } from 'react';
 import { LedgerRow } from '@/components/LedgerRow';
-import { StockHolding } from '@/types';
+import { Account, StockHolding } from '@/types';
 import {
   calculateHoldingCost,
   calculatePortfolioAnalytics,
@@ -10,6 +10,7 @@ import {
   formatNepaliNumber,
 } from '@/lib/calculations/finance';
 import { supabase } from '@/lib/supabase';
+import { getSignedInUser } from '@/lib/offline/session';
 import { useGuestMode } from '@/context/GuestModeContext';
 import { NepseCompanyMeta, NepsePricesApiResponse } from '@/lib/market-data';
 import {
@@ -73,6 +74,8 @@ export default function PortfolioPage() {
     updateGuestHoldingPrice,
     deleteGuestHolding,
     clearGuestHoldings,
+    guestAccounts,
+    addGuestAdjustment,
   } = useGuestMode();
 
   const [dbHoldings, setDbHoldings] = useState<StockHolding[]>([]);
@@ -114,7 +117,13 @@ export default function PortfolioPage() {
     symbol: string;
     sharesSold: number;
     realizedGain: number;
+    /** Where the sale money was logged, or why it wasn't. */
+    loggedTo?: string;
+    logError?: string;
   } | null>(null);
+  // The account the sale money went into ('' = not chosen yet, 'none' = not into one of my accounts).
+  const [sellAccountId, setSellAccountId] = useState<string>('');
+  const [dbAccounts, setDbAccounts] = useState<Account[]>([]);
 
   // Inline Current Price Editing State
   const [editingPriceId, setEditingPriceId] = useState<string | null>(null);
@@ -136,6 +145,10 @@ export default function PortfolioPage() {
 
     setDbHoldings((data ?? []).map(rowToHolding));
     setLoadingHoldings(false);
+
+    // The user's accounts, so a sale can be logged to the one the money went into.
+    const accountsRes = await supabase.from('accounts').select('id, name, type').order('created_at');
+    if (!accountsRes.error) setDbAccounts((accountsRes.data ?? []) as Account[]);
   };
 
   // Check auth session, then load this user's holdings from Supabase.
@@ -143,7 +156,8 @@ export default function PortfolioPage() {
     let isMounted = true;
 
     const init = async () => {
-      const { data } = await supabase.auth.getUser();
+      // Offline-safe: the session saved on this device, confirmed by the server when reachable.
+      const data = { user: await getSignedInUser() };
       if (!isMounted) return;
 
       const currentUserId = data.user?.id ?? null;
@@ -236,6 +250,8 @@ export default function PortfolioPage() {
   // Active holdings set (Supabase if authenticated, in-memory if guest)
   // Guest (sample) holdings only once the auth check has finished with no user.
   const activeHoldings = userId ? dbHoldings : authChecked ? guestHoldings : NO_HOLDINGS;
+  // Sale money lands in rupees, so a USD Dollar Card can't receive it.
+  const saleAccounts = (userId ? dbAccounts : authChecked ? guestAccounts : []).filter((a) => a.type !== 'dollar_card');
 
   // Overlay live prices on top of stored holdings for calculation and display
   const effectiveHoldings = useMemo(() => {
@@ -434,6 +450,11 @@ export default function PortfolioPage() {
       setFormError('Please enter what you received in total, after all charges (Rs. >= 0).');
       return;
     }
+    const receivingAccount = saleAccounts.find((a) => a.id === sellAccountId) ?? null;
+    if (saleAccounts.length > 0 && !sellAccountId) {
+      setFormError('Choose which account the sale money went into.');
+      return;
+    }
 
     // The shares sold carry their proportional share of the holding's cost.
     const costPerShare = calculateHoldingCost(holding) / holding.shares;
@@ -472,7 +493,35 @@ export default function PortfolioPage() {
       sellGuestHolding(sellHoldingId, parsedShares, parsedProceeds);
     }
 
-    setSellConfirmation({ symbol: holding.symbol, sharesSold: parsedShares, realizedGain });
+    // Log the sale money to the account it went into. It is a balance adjustment,
+    // not income: selling shares turns an investment into money you already owned,
+    // so it must not inflate income or the savings rate.
+    let loggedTo: string | undefined;
+    let logError: string | undefined;
+    if (receivingAccount && parsedProceeds > 0) {
+      const today = new Date(Date.now() + (5 * 60 + 45) * 60_000).toISOString().slice(0, 10);
+      const note = `NEPSE sale: ${formatNepaliNumber(parsedShares, 0)} ${holding.symbol} @ Rs ${parsedSellPricePerShare} (realised ${
+        realizedGain >= 0 ? 'gain' : 'loss'
+      } Rs ${formatNepaliNumber(Math.abs(realizedGain))})`.slice(0, 250);
+      if (userId) {
+        const { error } = await supabase.from('balance_adjustments').insert({
+          user_id: userId,
+          account_id: receivingAccount.id,
+          amount: Math.round(parsedProceeds * 100) / 100,
+          date: today,
+          note,
+          verified: false,
+        });
+        if (error) logError = `The sale is recorded, but adding Rs ${formatNepaliNumber(parsedProceeds)} to ${receivingAccount.name} failed. Add it there with Reconcile on the Income & expenses page.`;
+        else loggedTo = receivingAccount.name;
+      } else {
+        addGuestAdjustment({ accountId: receivingAccount.id, amount: Math.round(parsedProceeds * 100) / 100, date: today, note, verified: false });
+        loggedTo = receivingAccount.name;
+      }
+    }
+
+    setSellConfirmation({ symbol: holding.symbol, sharesSold: parsedShares, realizedGain, loggedTo, logError });
+    setSellAccountId('');
     setSellHoldingId('');
     setSellShares('');
     setSellPricePerShare('');
@@ -715,8 +764,10 @@ export default function PortfolioPage() {
                 Sold {formatNepaliNumber(sellConfirmation.sharesSold, 0)} {sellConfirmation.symbol} —
                 realized {sellConfirmation.realizedGain >= 0 ? 'gain' : 'loss'} of{' '}
                 {formatNepaliCurrency(Math.abs(sellConfirmation.realizedGain))}.
+                {sellConfirmation.loggedTo && ` The sale money was added to ${sellConfirmation.loggedTo}.`}
               </Notice>
             )}
+            {sellConfirmation?.logError && <Notice tone="warn">{sellConfirmation.logError}</Notice>}
 
             {mode === 'buy' ? (
               <form onSubmit={handleBuy} className="space-y-3">
@@ -946,6 +997,29 @@ export default function PortfolioPage() {
                     What actually landed in your account — shares &times; price per share, minus
                     broker commission, DP and capital gains tax.
                   </FieldHint>
+                </div>
+
+                <div>
+                  <Label htmlFor="sellAccount">Money went into</Label>
+                  {saleAccounts.length > 0 ? (
+                    <>
+                      <Select id="sellAccount" value={sellAccountId} onChange={(e) => setSellAccountId(e.target.value)} required>
+                        <option value="">Choose an account</option>
+                        {saleAccounts.map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.name}
+                          </option>
+                        ))}
+                        <option value="none">Not into one of my accounts</option>
+                      </Select>
+                      <FieldHint>
+                        The total sale proceeds are added to this account&apos;s balance. It is not counted as income, so it
+                        doesn&apos;t change your savings rate.
+                      </FieldHint>
+                    </>
+                  ) : (
+                    <FieldHint>Add your bank account on the Income &amp; expenses page to have sales logged to it automatically.</FieldHint>
+                  )}
                 </div>
 
                 {sellCharges !== null && (

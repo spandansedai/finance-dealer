@@ -11,6 +11,7 @@ import './globals.css';
 import { Navbar } from '@/components/Navbar';
 import { Footer } from '@/components/Footer';
 import { GuestModeProvider } from '@/context/GuestModeContext';
+import { OfflineSupport } from '@/components/OfflineSupport';
 
 /**
  * Geist Sans — headings, mastheads, and body prose. See DESIGN.md §2.
@@ -51,6 +52,8 @@ export const metadata: Metadata = {
   title: 'Nepali Personal Finance & NEPSE OS | FinanceDealer',
   description:
     'A personal account book for Nepal — salary, monthly expenses, savings goals, and NEPSE portfolio tracking, kept in rupees and lakhs.',
+  // Installed on an iPhone home screen, open full screen with the app's own name.
+  appleWebApp: { capable: true, title: 'FinanceDealer', statusBarStyle: 'default' },
 };
 
 /**
@@ -71,6 +74,7 @@ export default function RootLayout({
     >
       <body className="min-h-screen flex flex-col overflow-x-hidden">
         <GuestModeProvider>
+          <OfflineSupport />
           <Navbar />
           <div className="flex-1 w-full max-w-full overflow-x-hidden">{children}</div>
           <Footer />
